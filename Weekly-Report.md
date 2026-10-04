@@ -3,11 +3,11 @@
 **What did I accomplish last week?**
 
 1. Read 5 report
-  a. https://github.com/guan404ming/WebCrawler/issues/38
-  b. https://github.com/hedger9487/WebCrawler/issues/8#issue-4603964592
-  c. https://github.com/YungEnHsieh/WebSearchEngine/issues/4#issue-4603671374
-  d. https://github.com/chenyan1114/WebSearchEngine/issues/8
-  e. https://github.com/guan404ming/WebCrawler/issues/39
+   a. https://github.com/guan404ming/WebCrawler/issues/38
+   b. https://github.com/hedger9487/WebCrawler/issues/8#issue-4603964592
+   c. https://github.com/YungEnHsieh/WebSearchEngine/issues/4#issue-4603671374
+   d. https://github.com/chenyan1114/WebSearchEngine/issues/8
+   e. https://github.com/guan404ming/WebCrawler/issues/39
 2. Investigate the bottleneck of current setup
 3. Setup planning for [Database Parallelization](https://linear.app/acliang/project/database-parallelization-632b0f726f2a/overview)
 
