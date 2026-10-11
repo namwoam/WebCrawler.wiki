@@ -20,3 +20,20 @@
 **Any blockers?**
 
 None
+
+## 2026-10-04\~2026-10-11
+
+**What did I accomplish last week?**
+
+1. Setup (a)Cassandra (b)YugabyteDB (c) CockroachDB cluster on the server with 2-node 1-replica configuration
+2. Setup dashboard for the 3 db system
+3. Setup identical schema as postgres on YugabyteDB and CockroachDB since these are postgres-compatible
+
+**What will I work on this week?**
+
+1. Run the migration, it should take around 2 days according to the estimation of YugabyteDB
+2. (To Be Discussed) Separate the current WebCrawler components into different repos so in the future it could be managed by k8s
+
+**Any blockers?**
+
+None
