@@ -28,6 +28,7 @@ None
 1. Setup (a)Cassandra (b)YugabyteDB (c) CockroachDB cluster on the server with 2-node 1-replica configuration
 2. Setup dashboard for the 3 db system
 3. Setup identical schema as postgres on YugabyteDB and CockroachDB since these are postgres-compatible
+4. https://github.com/namwoam/WebCrawler/issues/3
 
 **What will I work on this week?**
 
