@@ -32,7 +32,14 @@ None
 **What will I work on this week?**
 
 1. Run the migration, it should take around 2 days according to the estimation of YugabyteDB
-2. (To Be Discussed) Separate the current WebCrawler components into different repos so in the future it could be managed by k8s
+2. **(To Be Discussed) Set up a multi-server container orchestration system, such as Kubernetes (K8s), to streamline future development.**
+
+We currently have two machines: `ubuntu1`, which hosts `cralwerdb`, and `ubuntu2`, which hosts the crawler applications. As storage on `ubuntu1` is becoming a bottleneck, we plan to deploy a distributed database to use the storage capacity of both machines through a unified interface.
+
+Our current Docker setup lacks built-in cross-host networking, so deploying distributed systems requires manually configuring host addresses and port mappings. This increases setup complexity and maintenance effort. Kubernetes provides cross-node networking and service discovery, making it easier to deploy new services and maintain existing ones.
+
+We can start by deploying the distributed database on Kubernetes, then gradually migrate the remaining applications.
+
 
 **Any blockers?**
 
