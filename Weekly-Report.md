@@ -42,7 +42,7 @@ We can start by deploying the distributed database on Kubernetes, then gradually
 
 **Any blockers?**
 
-## 2026-10-04\~2026-10-11
+## 2026-10-12\~2026-10-19
 
 **What did I accomplish last week?**
 
