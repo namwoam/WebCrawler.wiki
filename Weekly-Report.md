@@ -42,4 +42,18 @@ We can start by deploying the distributed database on Kubernetes, then gradually
 
 **Any blockers?**
 
+## 2026-10-04\~2026-10-11
+
+**What did I accomplish last week?**
+
+1. https://github.com/NTU-CSIE5376/WebCrawler/pull/84
+
+**What will I work on this week?**
+
+To be discussed
+
+**Any blockers?**
+
+The 3 and 4 server seems to be lacking hard drive? would need then for the whole system to be operational.
+
 None
