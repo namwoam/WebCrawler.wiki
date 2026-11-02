@@ -118,6 +118,45 @@ Distributed Arch:
 +---------------------------+
 ```
 
+Lease Arch
+```
+                      +-------------------------+
+                      | Task pending in Valkey  |
+                      +------------+------------+
+                                   |
+                      CLAIM validates admission
+                                   |
+                                   v
+                      +-------------------------+
+                      | Leased to Worker A      |
+                      | Unique token            |
+                      | Network deadline: +60s  |
+                      | Task deadline: +180s    |
+                      +------------+------------+
+                                   |
+                 +-----------------+------------------+
+                 |                                    |
+                 v                                    v
+       +---------------------+             +-------------------------+
+       | Download finishes   |             | Worker crashes or fails |
+       | Release net permit  |             | to complete the task    |
+       +----------+----------+             +------------+------------+
+                  |                                     |
+                  v                         Task lease deadline passes
+       +---------------------+                          |
+       | Upload result       |                          v
+       | API validates token |             +-------------------------+
+       | Save files, then ACK|             | RECOVER returns task    |
+       +----------+----------+             | to the pending queue    |
+                  |                        +------------+------------+
+                  v                                     |
+       +---------------------+                          v
+       | Done                |             +-------------------------+
+       | Remove lease state  |             | Another worker claims   |
+       | Update job counters |             | it with a new token     |
+       +---------------------+             +-------------------------+
+```
+
 **What will I work on this week?**
 1. Finalize the design of distributed crawler
 
