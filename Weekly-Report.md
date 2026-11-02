@@ -57,3 +57,21 @@ To be discussed
 The 3 and 4 server seems to be lacking hard drive? would need then for the whole system to be operational.
 
 None
+
+## 2026-10-26\~2026-11-2 (+Midterm Report)
+
+### Business Impact
+
+### Technical Detail
+
+**What did I accomplish last week?**
+
+1. Merged the crawler API into production.
+2. Implemented a middleware interface for high value domaines (youtube & wikipedia) & declarative cite policy config file for better manage QPS settings for each domain
+3. Implemented a distributed crawler PoC that reaches ~1000 QPS on 3 node with 50 workers.
+
+**What will I work on this week?**
+1. Finalize the design of distributed crawler
+
+**Any blockers?**
+None
