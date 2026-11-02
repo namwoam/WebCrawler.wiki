@@ -70,6 +70,42 @@ None
 2. Implemented a middleware interface for high value domaines (youtube & wikipedia) & declarative cite policy config file for better manage QPS settings for each domain. Pushing the QPS of wikipedia from 3 to 10.
 3. Implemented a distributed crawler PoC that reaches ~1000 QPS (400k urls with diverse domain) on 3 node with 50 workers. Deployed to k3d cluster.
 
+Distributed Arch:
+```
++------------------+
+|      Client      |
++--------+---------+
+         | Submit URLs / query status
+         v
++------------------+      Save manifests/results      +--------------------+
+|   FastAPI API    | --------------------------------> | Persistent storage |
++--------+---------+                                   +---------+----------+
+         ^                                                       |
+         | Upload HTML and metadata                              | Read manifests
+         |                                                       v
+         |                                             +--------------------+
+         |                                             |   Outbox scanner   |
+         |                                             +---------+----------+
+         |                                                       | Publish tasks
+         |                                                       v
+         |                                             +--------------------+
+         |          Acknowledge completion             |       Valkey       |
+         +-------------------------------------------> |  Shared frontier   |
+         |                                             +---------+----------+
+         |                                                       | Claim tasks
+         |                                                       | and permits
+         |                                                       v
++--------+------------------+                          +--------------------+
+|     Scrapy workers        | <------------------------+                    |
+|  across Kubernetes nodes  |
++-------------+-------------+
+              | HTTP requests
+              v
++---------------------------+
+|      Target websites      |
++---------------------------+
+```
+
 **What will I work on this week?**
 1. Finalize the design of distributed crawler
 
