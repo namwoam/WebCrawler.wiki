@@ -79,6 +79,9 @@ None
 2. Implemented a middleware interface for high value domaines (youtube & wikipedia) & declarative cite policy config file for better manage QPS settings for each domain. Pushing the QPS of wikipedia from 3 to 10.
 3. Implemented a distributed crawler PoC that reaches ~1000 QPS (400k urls with diverse domain) on 3 node with 50 workers. Deployed to k3d cluster.
 
+<img width="1139" height="770" alt="Screenshot 2026-11-02 at 4 18 59 AM" src="https://github.com/user-attachments/assets/797d480e-4987-494b-aa0a-753286b03737" />
+
+
 Distributed Arch:
 ```
 +------------------+
