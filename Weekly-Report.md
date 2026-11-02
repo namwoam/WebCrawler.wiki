@@ -67,8 +67,8 @@ None
 **What did I accomplish last week?**
 
 1. Merged the crawler API into production.
-2. Implemented a middleware interface for high value domaines (youtube & wikipedia) & declarative cite policy config file for better manage QPS settings for each domain
-3. Implemented a distributed crawler PoC that reaches ~1000 QPS on 3 node with 50 workers.
+2. Implemented a middleware interface for high value domaines (youtube & wikipedia) & declarative cite policy config file for better manage QPS settings for each domain. Pushing the QPS of wikipedia from 3 to 10.
+3. Implemented a distributed crawler PoC that reaches ~1000 QPS (400k urls with diverse domain) on 3 node with 50 workers.
 
 **What will I work on this week?**
 1. Finalize the design of distributed crawler
