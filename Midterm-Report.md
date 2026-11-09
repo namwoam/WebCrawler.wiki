@@ -139,6 +139,75 @@ The network slot remains reserved until the download finishes or is cancelled; i
 
 Recovery returns expired owned tasks to the frontier and gives a subsequent worker a new token. A stale worker cannot acknowledge through an invalidated token. Execution remains **at least once**: a crash between file persistence and Valkey acknowledgement can lead to another fetch. Filesystem writes and ACK are separate operations, and the implementation does not provide an exactly-once transaction across them. Deadline passage makes a lease recoverable; ACK currently checks ownership rather than independently rejecting every past-deadline token. See [lease.md](lease.md) for the detailed lifecycle.
 
+### 3.3 Lease 
+
+```
+claim_time       = Valkey.TIME()             # server time, seconds
+lease_deadline   = claim_time + 180          # ownership through result upload
+network_deadline = claim_time + 180          # upper bound on network reservation
+
+interval         = 1 / HOST_QPS             # default: 1/32 = 0.03125 seconds
+host_next_start  = authorization_time + interval
+
+remaining = min(lease_deadline,
+                network_deadline,
+                host_reservation_score) - Valkey.TIME()
+```
+
+All tokens created by one CLAIM Lua execution use that execution's server timestamp. Subsequent claims get their own timestamps. Host rate-clock TTL and robots-cache TTL are separate from task deadlines.
+
+This pseudocode summarizes the successful admission path. Each atomic block represents a Lua script; scheduling details and invalid-task cleanup are abbreviated.
+
+```
+ATOMIC CLAIM(worker, capacity):
+    now = Valkey.TIME()
+
+    for each eligible candidate, subject to scan and batch limits:
+        task = candidate_from_ready_host_queue()
+        host = task.group
+
+        remove reservations from network[host] with deadline <= now
+
+        if task is not pending OR job is cancelled/expired:
+            perform invalid-task cleanup
+            continue
+
+        ensure robots readiness for page task
+        skip_http = task has an explicit denied robots state
+
+        if robots pending OR task.not_before > now:
+            return task to queue and schedule another check
+            continue
+
+        if NOT skip_http:
+            if host_next_start[host] > now:
+                return task to queue and schedule another check
+                continue
+            if number_of(network[host]) >= task.concurrency:
+                return task to queue and schedule another check
+                continue
+
+        token = unique_claim_id + candidate_index
+        task.token = token
+        task.worker = worker
+        task.attempt += 1
+        task.network_started = unset
+        task.granted_at = now
+        task.network_deadline = now + 180
+        task.lease_deadline = now + 180
+
+        if NOT skip_http:
+            network[host].add(token, score=task.network_deadline)
+
+        states[task.id] = "leased:" + token
+        leases[token] = task
+        lease_deadlines.add(token, score=task.lease_deadline)
+        return task to worker
+
+    # Claim reserves capacity but does NOT advance host_next_start.
+```
+```
+
 ## 4. Sustained one-million-URL experiment
 
 ### 4.1 Objective and configuration
