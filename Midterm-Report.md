@@ -139,7 +139,7 @@ The network slot remains reserved until the download finishes or is cancelled; i
 
 Recovery returns expired owned tasks to the frontier and gives a subsequent worker a new token. A stale worker cannot acknowledge through an invalidated token. Execution remains **at least once**: a crash between file persistence and Valkey acknowledgement can lead to another fetch. Filesystem writes and ACK are separate operations, and the implementation does not provide an exactly-once transaction across them. Deadline passage makes a lease recoverable; ACK currently checks ownership rather than independently rejecting every past-deadline token. See [lease.md](lease.md) for the detailed lifecycle.
 
-### 3.3 Lease 
+### 3.4 Lease Design
 
 ```
 claim_time       = Valkey.TIME()             # server time, seconds
