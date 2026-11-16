@@ -162,3 +162,20 @@ Lease Arch
 
 **Any blockers?**
 None
+
+## 2026-11-09\~2026-11-16
+
+**What did I accomplish last week?**
+
+1. https://github.com/NTU-CSIE5376/WebCrawler/pull/142
+2. https://github.com/NTU-CSIE5376/WebCrawler/pull/130
+3. https://github.com/NTU-CSIE5376/WebCrawler/pull/147
+4. https://github.com/NTU-CSIE5376/WebCrawler/pull/133
+
+**What will I work on this week?**
+
+1. Dedicated worker on top 10 domains, shared by normal and manual workflow. The domains could be either fixed or dynamica, TBD.
+
+**Any blockers?**
+
+None
