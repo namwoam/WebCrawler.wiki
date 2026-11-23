@@ -1,5 +1,3 @@
-# Offerer and crawler architecture: v1 and proposed v2
-
 ## Status and purpose
 
 This document compares the existing domain-file framework with the proposed
