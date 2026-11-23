@@ -36,3 +36,69 @@ while True:
 
     sleep(SCAN_INTERVAL_SECONDS)
 ```
+
+## Old Crawler
+
+```
+DOMAIN_LOW_WATERMARK = 10  # Number of owned domains, not URLs
+GLOBAL_CONCURRENCY = 256
+
+while running:
+    # 1. Load normal work
+    if startup_or_forced or owned_domain_count < DOMAIN_LOW_WATERMARK:
+        files = select_ready_domain_files(
+            exclude=owned_domains,
+            limit=DOMAIN_LOW_WATERMARK - owned_domain_count,
+        )
+
+        for file in files:
+            domain, urls = read(file)
+            delete(file)  # ← File disappears before its URLs finish
+
+            pending_urls[domain] += len(urls)
+
+            for url in urls:
+                normal_request_queue.push(url)
+
+    # 2. Admit requests
+    if downloader_at_global_limit(GLOBAL_CONCURRENCY):
+        wait_for_progress()
+        continue
+
+    if scraper_response_buffer_full():
+        wait_for_processing()  # ← Pauses new downloads for every domain
+        continue
+
+    request = normal_request_queue.pop_from_least_active_slot()
+
+    if request is None:
+        wait_for_work()
+        continue
+
+    # 3. Download under existing policies
+    response = download(
+        request,
+        obey_robots=True,
+        obey_site_delay=True,
+        obey_site_concurrency=True,
+        obey_shared_concurrency_budget=True,
+    )
+
+    if retry_or_redirect_required(response):
+        normal_request_queue.push(next_request(response))
+        continue
+
+    # 4. Process the final result
+    if successful_html(response):
+        item = parse_html_and_extract_links(response)
+    else:
+        item = build_failure_record(response)
+
+    pending_urls[request.domain] -= 1
+
+    if pending_urls[request.domain] == 0:
+        release_owned_domain(request.domain)
+
+    # ← Ownership is released before output persistence finishes
+    write_jsonl_through_existing_pipeline(item)
+```
