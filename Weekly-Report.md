@@ -196,6 +196,10 @@ None
 
 https://github.com/namwoam/WebCrawler/wiki/Offerer-&-Crawler-renovate-proposal
 
+TODO:
+1. Add metric to upper limit utilization of top 20 domains, remove auto throttling.
+2. Separate discover url with html content so different injestor won't block each other. 
+
 **Any blockers?**
 
 None
