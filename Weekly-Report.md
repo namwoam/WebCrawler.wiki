@@ -182,3 +182,19 @@ None
 **Any blockers?**
 
 None
+
+## 2026-11-17~2026-11-23
+
+**What did I accomplish last week?**
+
+1. https://github.com/NTU-CSIE5376/WebCrawler/pull/153
+2. https://github.com/NTU-CSIE5376/WebCrawler/pull/155
+3. https://github.com/NTU-CSIE5376/WebCrawler/pull/154
+4. https://github.com/NTU-CSIE5376/WebCrawler/pull/142
+
+**What will I work on this week?**
+
+**Any blockers?**
+
+None
+
