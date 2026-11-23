@@ -194,6 +194,8 @@ None
 
 **What will I work on this week?**
 
+https://github.com/namwoam/WebCrawler/wiki/Offerer-&-Crawler-renovate-proposal
+
 **Any blockers?**
 
 None
