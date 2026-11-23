@@ -1,27 +1,38 @@
 ## Old offerer
 
-```mermaid
-flowchart TB
-    A[Start refill cycle] --> B{Enough domain files already queued?}
-    B -->|Yes| Z[Wait for next cycle]
-    B -->|No| C[Find eligible domains in assigned shards]
+```
+MAX_READY_DOMAINS = 200
+REFILL_WATERMARK = 120
+URLS_PER_DOMAIN = 100       # ← Main per-domain supply limit
+SCAN_INTERVAL_SECONDS = 60  # ← Sleep after the entire refill pass
 
-    C --> D["Exclude paused domains,<br/>domains already queued,<br/>and domains without crawlable URLs"]
-    D --> E[Rank domains by domain score]
-    E --> F[Choose next domain]
+while True:
+    ready_domains = scan_domain_files()
 
-    F --> G[Find its crawlable URLs]
-    G --> H["Rank URLs:<br/>scored first → higher score → older scheduling"]
-    H --> I[Claim up to the per-domain batch limit]
-    I --> J["Skip locked URLs;<br/>mark claimed URLs as scheduled"]
+    if len(ready_domains) < REFILL_WATERMARK:
+        free_slots = MAX_READY_DOMAINS - len(ready_domains)
 
-    J --> K{Any URLs claimed?}
-    K -->|Yes| L[Publish one domain file]
-    K -->|No| M{More candidates and queue space?}
-    L --> M
+        candidates = find_eligible_domains(
+            exclude=ready_domains,
+            order_by="domain_score DESC",
+        )
 
-    M -->|Yes| F
-    M -->|No| Z
-    Z --> A
+        published = 0
 
+        for domain in candidates:
+            if published >= free_slots:
+                break
+
+            urls = claim_urls(
+                domain=domain,
+                order_by="scored first, score DESC, oldest scheduling",
+                limit=URLS_PER_DOMAIN,  # ← Only 100, even for valuable domains
+                skip_locked=True,
+            )
+
+            if urls:
+                publish_domain_file(domain, urls)
+                published += 1
+
+    sleep(SCAN_INTERVAL_SECONDS)
 ```
