@@ -1,5 +1,8 @@
 
-The offerer and 
+The offerer and the crawler operated under the assumption that domain size are fixed, so
+
+(a) Offerer will first get domains, then retrieve a fixed amount of urls.
+(b) Crawler will get more urls if the number of domains is lower than a certain threshold.
 
 ## Old offerer
 
@@ -72,7 +75,7 @@ while running:
         wait_for_processing()  # ← Pauses new downloads for every domain
         continue
 
-    request = normal_request_queue.pop_from_least_active_slot()
+    request = normal_request_queue.pop_from_least_active_slot() <- select domain with fewer active request
 
     if request is None:
         wait_for_work()
@@ -105,3 +108,68 @@ while running:
     # ← Ownership is released before output persistence finishes
     write_jsonl_through_existing_pipeline(item)
 ```
+
+### New offerer design
+
+Will formulate a MIP to optimize best value urls submission.
+
+```
+while running:
+    retry_saved_submissions()
+
+    jobs = api.list_active_jobs(my_offerer_reference)
+    outstanding = count_unfinished_urls(jobs)
+    budget = MAX_OUTSTANDING_URLS - outstanding
+
+    if budget > 0:
+        ## parameters
+
+        # (a) recorded domain QPS
+        # (b) domain score
+        # (c) url scores
+        # (d) domain outstanding urls
+
+
+        # Always establish a cheap, feasible baseline.
+        greedy_plan = greedy_allocate(candidates, constraints)
+
+        # Improve the allocation within a bounded computation budget.
+        mip_plan = solve_mip(
+            candidates,
+            constraints,
+            time_limit=1_second,
+        )
+
+        heuristic_plan = simulated_annealing(
+            initial_plan=greedy_plan,
+            candidates=candidates,
+            constraints=constraints,
+            time_limit=20_milliseconds,
+        )
+
+        plan = best_feasible_plan(
+            greedy_plan,
+            mip_plan,       # May be absent or only a feasible incumbent
+            heuristic_plan,
+        )
+
+        # plan[domain] is optimized, rather than always being 512.
+        for domain, allocated_count in plan.items():
+            urls = atomically_claim(
+                candidates.frontier(domain),
+                count=allocated_count,
+                recheck_eligibility=True,
+                skip_locked=True,
+            )
+
+            if urls:
+                save_submission_to_outbox(domain, urls)
+                api.submit_ingest_job(domain, urls)
+                remove_submission_from_outbox(domain)
+
+    sleep(REFILL_INTERVAL)
+```
+
+### New crawler
+
+Will deprecate the old normal operation path, use the API path and attach the ingester to it, also the crawler should expose QPS metrics or offerer would retrieve it from current telemetry system.
