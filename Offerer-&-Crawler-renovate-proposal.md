@@ -1,297 +1,166 @@
-## Status and purpose
+# Old normal-crawling flow and the two proposed changes
 
-This document compares the existing domain-file framework with the proposed
-API-job framework. V2 support is implemented locally and has been staged for a
-crawler 0 canary. That test was interrupted by the VPN outage before its
-measurement began. V2 is not a completed production rollout, and its throughput
-improvement has not been established. Current production recovery must be
-verified separately when connectivity returns.
-
-The goal is to reuse the existing API job mechanism for normal crawling, bound
-accepted work through output persistence, and give the offerer visibility into
-unfinished jobs. Business decisions stay in the offerer; download policies and
-execution stay in the crawler.
-
-**The proposed framework retains the existing API consumer's remaining service time
-scheduling heuristic. It does not require strict FIFO execution.**
-
-## V1: domain files for normal crawling, jobs for API downloads
+Solid arrows show the **old normal operation**. The two orange annotations mark
+proposed changes; they are not additional steps in the old flow. Configuration
+values such as watermarks, batch sizes, and concurrency limits are omitted here
+because they are tunable.
 
 ```mermaid
-flowchart TD
-    DB[(URL frontier and scores)] --> O[Offerer: select and claim URLs]
-    O --> F[Per-domain files in crawler queue]
-    F --> Q[Crawler: read files into normal request queues]
-    Q --> D[Shared downloader and site limits]
-    D --> P[Normal HTML parser and link extraction]
-    P --> W[Crawler output JSONL]
-    W --> R[Router]
-    R --> I[Ingestor]
-    I --> DB
-    DB --> S[Background scorer]
-    S --> DB
+flowchart TB
+    DB[(Database: URL frontier, domain state, scores)]
 
-    C[API client] --> A[API: create download job]
-    A --> J[File-backed job partitions]
-    J --> M[Bounded API job consumer]
-    M --> D
-    D --> H[API callback: save HTML and result metadata]
-    H --> JR[Job result storage]
+    subgraph OFFERER[Offerer: choose what to crawl]
+        OT[Start refill cycle for this offerer's shard range]
+        OF[Scan ready domain files in the assigned crawler directory]
+        OW{Ready-file count below refill watermark?}
+        OP[Peek eligible domains and URLs within assigned shards]
+        OR[Order candidates using database scores and scheduling state]
+        ON{More candidates and free file slots?}
+        OC[Claim a bounded URL batch for one domain]
+        OU[Recheck eligibility and pause state; skip locked rows]
+        OD[Commit scheduling updates: should_crawl=false, scheduling time and counters]
+        OE{Claim returned URLs?}
+        PUB[Atomically publish domain_ID.json: timestamp, domain ID, URL list]
+        OS[Wait for next configured refill cycle]
+
+        OT --> OF --> OW
+        OW -->|No| OS
+        OW -->|Yes| OP --> OR --> ON
+        ON -->|No| OS
+        ON -->|Yes| OC --> OU --> OD --> OE
+        OE -->|No| ON
+        OE -->|Yes| PUB --> ON
+        OS --> OT
+    end
+
+    DB --> OP
+    DB --> OU
+    OD --> DB
+
+    FILES[(Ready domain files on shared IPC storage)]
+    PUB --> FILES
+    FILES --> OF
+
+    subgraph INTAKE[Crawler: old normal-work intake]
+        CT[Startup, periodic top-up, completion or idle event]
+        CW{Domain watermark permits loading, or forced intake?}
+        CR[Choose ready files; exclude domains already owned by the crawler]
+        READ[Read a domain's URL list and delete its ready file]
+        RES[Increment pending URL and per-domain ownership counters]
+        BUILD[Build normal Scrapy requests with parse callback and error callback]
+        NQ[Normal request queues]
+
+        CT --> CW
+        CW -->|No| CT
+        CW -->|Yes| CR --> READ --> RES --> BUILD --> NQ
+    end
+
+    FILES --> CR
+
+    subgraph DISPATCH[Crawler: scheduling and downloading]
+        ENGINE{Can the engine admit another request?}
+        PAUSE[Wait: global downloader capacity or scraper response-buffer threshold reached]
+        SOURCE[Select normal or API/manual source using configured sharing policy]
+        SLOT[Downloader-aware scheduling: choose a least-active queued slot]
+        POLICY[Apply site headers and middleware, robots rules, and shared concurrency leases]
+        LIMIT[Wait as needed for the site's slot delay and concurrency allowance]
+        HTTP[Perform HTTP request and receive response body]
+        RETRY{Retry or redirect required and allowed?}
+        ROUTE{Which callback owns this request?}
+
+        NQ --> ENGINE
+        ENGINE -->|No| PAUSE --> ENGINE
+        ENGINE -->|Yes| SOURCE --> SLOT --> POLICY --> LIMIT --> HTTP
+        HTTP --> RETRY
+        RETRY -->|Yes: retain source| SOURCE
+        RETRY -->|No: final response or failure| ROUTE
+    end
+
+    API[Existing API download jobs: separate bounded job consumer]
+    MQ[API/manual request queues]
+    API --> MQ --> SOURCE
+
+    subgraph PROCESS[Crawler: old normal response processing]
+        RESULT{Final result}
+        HTML{Accepted HTML content type?}
+        PARSE[Parse HTML using configured parser pool or inline parser]
+        EXTRACT[Extract title, links, anchors and page features]
+        ITEM[Build normal page-result item]
+        FAIL[Build normal failure item: HTTP, network or non-HTML result]
+        OWN[Release normal pending and per-domain ownership counters]
+        PIPE[Run existing JSON output pipeline]
+        WRITE[Append record to normal time-bucketed crawl-output JSONL]
+
+        ROUTE -->|Normal request| RESULT
+        RESULT -->|Response| HTML
+        RESULT -->|Error callback| FAIL
+        HTML -->|Yes| PARSE --> EXTRACT --> ITEM
+        HTML -->|No| FAIL
+        ITEM --> OWN
+        FAIL --> OWN
+        OWN --> PIPE --> WRITE
+        OWN -->|May trigger top-up| CT
+        WRITE -->|Processing progress allows further admission| ENGINE
+    end
+
+    FETCH[Existing API callback: save HTML and per-URL job metadata; no normal parsing]
+    ROUTE -->|API/manual request| FETCH
+    FETCH --> APIRESULT[(API job result storage)]
+
+    subgraph DOWNSTREAM[Existing downstream processing]
+        OUTPUT[(Normal crawl-output JSONL)]
+        SCAN[Router scans output and waits for eligible time folders]
+        ROUTER[Route crawl results and discovered links to ingestion streams]
+        INGEST[Ingestor reads routed records and writes database batches]
+        INLINE[Inline scoring where applicable, UPSERTs, history and commit]
+        SCORE[Background scorer refreshes due URL scores]
+
+        WRITE --> OUTPUT --> SCAN --> ROUTER --> INGEST --> INLINE --> DB
+        DB --> SCORE --> DB
+    end
+
+    C1["CHANGE 1 — Offerer publication and refill visibility<br/>Replace domain-file publication/counting with HTTP ingest-job submission<br/>Query active jobs to count queued plus processing URLs"]
+    C2["CHANGE 2 — Crawler intake and completion boundary<br/>Replace normal domain-file loading with the existing bounded API job consumer<br/>Add ingest mode using the same parser and JSONL writer<br/>Keep work outstanding until its output is persisted"]
+
+    C1 -.-> OF
+    C1 -.-> PUB
+    C2 -.-> READ
+    C2 -.-> RES
+    C2 -.-> OWN
+    C2 -.-> PIPE
+
+    classDef change fill:#fff3cd,stroke:#b45309,stroke-width:2px,color:#111827;
+    classDef target fill:#fffbeb,stroke:#b45309,stroke-width:2px;
+    class C1,C2 change;
+    class OF,PUB,READ,RES,OWN target;
 ```
 
-### Normal crawling
+## The two details to change
 
-1. The offerer selects eligible domains and URLs from its assigned database
-   shards, using scores and scheduling state. Claiming a URL updates its
-   scheduling state in the database.
-2. It publishes `domain_<id>.json` files containing a domain ID, publication
-   timestamp, and URLs. URL and domain scores are not part of this contract.
-3. The crawler reads a file, removes it from the ready directory, and loads the
-   URLs into its request queues. Work can remain queued or processing after its
-   domain file has disappeared.
-4. Scrapy dispatches requests under global and per-site limits. The normal path
-   uses downloader-aware, least-active-slot selection; experimental demand mode
-   additionally gates admission by policy-slot availability.
-5. Responses go through the normal parser and JSONL output pipeline. The router,
-   ingestor, and scorer process the resulting records through their existing
-   interfaces.
+| | Old operation | Proposed replacement |
+|---|---|---|
+| **1. Offerer publication and refill visibility** | Publish per-domain files and decide replenishment largely from the number of files still on disk. A consumed file disappears even though its URLs can remain queued or processing. | Submit `processing_mode: ingest` jobs through the API. Query pending/running jobs by offerer reference, count `total_urls - completed_urls`, and bound additional claims. The offerer needs no mount of the API job directory. |
+| **2. Crawler intake and acknowledgement** | Read and delete domain files, populate normal request queues, and release ownership counters when parsing/error handling finishes, before the JSON output pipeline finishes. | Reuse the bounded API job consumer for ingest work. Download, parse, extract links, and write through the existing normal pipeline. Acknowledge each URL after its JSONL output has been written and fsynced and its job result metadata is saved. |
 
-The ordinary refill logic mainly observes ready domain files. Their count does
-not fully describe work already inside the crawler. The demand experiment adds
-consumer inventory snapshots, but retains the domain-file transport and normal
-request queues. See [consumer-driven allocation](docs/12-consumer-demand-scheduling.md).
+The second change does **not** introduce strict FIFO execution. Retain the old
+API consumer's remaining-service-time heuristic, site limits, downloader-aware
+scheduling, and fetch/ingest source sharing. URL/domain business values remain
+inside the offerer; they are not sent to the crawler. The scheduling heuristic
+estimates work from backlog, delay and latency, rather than assigning business
+value to a site.
 
-### API downloads
+The router, ingestor and scorer keep reading the existing normal output/database
+paths. They do not read API job result storage. An ingest job being completed
+means its crawl output was persisted, not that database ingestion or background
+scoring has finished. Retries can produce duplicates: delivery is at-least-once.
 
-The existing API follows a different intake path. It accepts a URL list, routes
-it to the owning crawlers, and publishes a job manifest and per-worker markers.
-The API consumer groups unfinished URLs by downloader slot and admits a bounded
-number of requests. It saves HTML and per-URL results without running the normal
-parser, extracting links, or producing ingestion records.
+Chunk-ready notifications are a separate future change. They are not part of
+these two replacements and are not shown as implemented in this old-operation
+flowchart. If added, the crawler should announce persisted output chunks; the
+router should announce its routed chunks. The offerer should not announce that
+output is ready, and downstream processing should not wait for a whole job.
 
-Both paths share the downloader and site policies, but differ in intake,
-completion tracking, and response processing. A fast API-only download test
-therefore does not demonstrate the same throughput for full normal crawling.
-
-### Limitations motivating v2
-
-- A ready-file count can fall while substantial work remains queued internally.
-- Large internal queues weaken the connection between recent offerer decisions
-  and the work being executed now.
-- Free capacity for a valuable site does not guarantee admission: global
-  downloader or scraper backpressure can pause all new requests.
-- The API's bounded job lifecycle is available only to the HTML-download path.
-
-## V2: offerer and external clients submit jobs through the API
-
-```mermaid
-flowchart TD
-    DB[(URL frontier and scores)] --> O[Offerer: select and claim URLs]
-    O -->|GET active jobs| A[Job API]
-    O -->|POST ingest jobs| A
-    C[External client] -->|POST fetch or ingest jobs| A
-    A --> J[Job manifests and worker partitions]
-    J --> Q[One job consumer with fetch and ingest queues]
-    Q --> D[Shared downloader and site limits]
-    D -->|fetch| H[Save HTML and per-URL results]
-    D -->|ingest| P[Existing parser and link extraction]
-    P --> W[Existing JSONL writer]
-    W --> ACK[Acknowledge persisted output in job progress]
-    H --> JS[Job status and result storage]
-    ACK --> JS
-    JS --> A
-    W --> R[Existing router]
-    R --> I[Existing ingestor]
-    I --> DB
-    DB --> S[Existing background scorer]
-    S --> DB
-```
-
-### Responsibility boundaries
-
-| Component | Responsibility |
-|---|---|
-| Offerer | Evaluate domain/URL value, select eligible URLs, claim them, choose job sizes, and replenish within its outstanding-work budget. |
-| API | Validate submissions, normalize and deduplicate URLs within each request, determine worker ownership, publish jobs, and expose progress/results. |
-| Crawler | Admit and execute accepted jobs, enforce site policies and source sharing, parse ingest responses, persist output, and acknowledge completion. |
-| Router | Read normal crawl-output records and route them into the existing ingestion streams. |
-| Ingestor | Apply crawl results and discoveries to the database. |
-| Scorer | Continue existing inline/background scoring through the database path. |
-
-The offerer does not read crawler QPS rules, concurrency settings, AutoThrottle
-state, or hostname-specific middleware. The crawler receives no business scores
-and does not decide that a named website deserves more value-based priority.
-
-### Two processing modes
-
-| Mode | Processing | Output | Completion boundary |
-|---|---|---|---|
-| `fetch` | Download the submitted URL. | HTML and per-URL metadata in job storage. | The result has been saved. |
-| `ingest` | Download, parse, extract links/features, and use the normal output pipeline. | Normal crawl-output JSONL, plus per-URL job metadata. HTML is not copied into job storage. | The JSONL record has been written and fsynced, then job metadata is saved. |
-
-`fetch` remains the default for existing API clients. Ingest jobs reuse the
-existing parser pool and JSON writer; they do not introduce another parser,
-writer process pool, router, or ingestor.
-
-HTTP and network failures in ingest jobs produce the usual failure records.
-Those URLs count as failed after their failure records have been persisted.
-Parser or output infrastructure failures leave work unfinished for retry.
-
-### Offerer/API contract
-
-The offerer submits through the existing endpoint:
-
-```http
-POST /v1/manual-bulk-crawls
-Content-Type: application/json
-```
-
-```json
-{
-  "urls": ["https://example.com/article"],
-  "processing_mode": "ingest",
-  "client_reference": "offerer/0/domain/123"
-}
-```
-
-The response contains a `job_id`. `client_reference` identifies the offerer and
-domain for bookkeeping; it conveys no domain value and is not an exactly-once
-idempotency key. The API retains responsibility for routing URLs to workers.
-
-Before claiming more URLs, the offerer queries its pending and running jobs:
-
-```http
-GET /v1/manual-bulk-crawls?crawler_id=0&client_prefix=offerer/0/&limit=200
-```
-
-The response contains `jobs` and `next_cursor`. Further pages use `after`.
-Finished job history is excluded. The offerer computes outstanding work as:
-
-```text
-sum(total_urls - completed_urls)
-```
-
-This includes queued, downloading, parsing, and writing URLs because ingest
-completion is acknowledged after output persistence. The offerer excludes
-domains with active jobs and caps additional claims using
-`max_outstanding_job_urls`.
-
-The offerer communicates with the API over HTTP. It does not need the API job
-directory mounted into `scheduler_control`. A small local dispatch outbox in
-its existing IPC storage retains submitted URL claims across HTTP failures.
-
-### Crawler scheduling: retain the existing heuristic
-
-Jobs are discovered in submission order and URLs retain their order within a
-source/site queue. **Execution across sites is not strict FIFO.** Among eligible
-slots, the consumer retains the existing estimate:
-
-```text
-seconds_per_url = max(slot_delay, observed_latency / slot_concurrency)
-remaining_service_time = remaining_URLs * seconds_per_url
-```
-
-It prefers the largest estimated remaining service time, with the existing small
-fixed random jitter for ties. This estimates remaining work; it is not a URL or
-domain business score. Latency uses the existing smoothed time-to-headers
-measurement, so the estimate is imperfect for slow response bodies.
-
-A site at its admission cap yields to other eligible sites. Global concurrency,
-site delays, AutoThrottle, robots policies, and shared concurrency leases remain
-in force. Scrapy's downloader-aware source queues are also retained: v2 does not
-remove every least-active-slot decision inside Scrapy.
-
-Fetch jobs use the API/manual source; ingest jobs use the normal source. Separate
-pending queues prevent a large, older fetch job from hiding ingest work for the
-same site. Under the existing weighted policy, both sources retain their shares
-while competing and can use the full relevant limit when the other has no work.
-These are request/admission shares, not CPU, memory, or end-to-end QPS guarantees.
-
-Accepted job requests remain outstanding through their processing and output
-acknowledgement. This bounds prefetch rather than loading a large normal-work
-backlog into Scrapy and releasing admission capacity at download completion.
-
-## Output, acknowledgement, and recovery
-
-The router and ingestor do **not** read API result storage. Ingest jobs write to
-the same crawler output location and JSONL schema as normal crawling. The router
-reads those records, the ingestor updates the database, and scoring continues
-through the existing database path.
-
-API status describes crawler work:
-
-```text
-accepted → pending → running → completed
-```
-
-`completed` means every URL has a persisted result, which may be success or
-failure. It does not mean the router has processed all output, the database has
-been updated, or background scoring has finished. Downstream lag must still be
-measured independently.
-
-Delivery is at-least-once. If the crawler writes a record and crashes before
-saving its job checkpoint, retry can produce a duplicate record. Similarly, an
-offerer reconciles a lost HTTP reply against active jobs before resubmitting;
-an already-completed job may be replayed if its acceptance was never recorded.
-The outbox does not make the database claim and filesystem publication a single
-transaction; that boundary remains a limitation if stronger delivery guarantees
-are required.
-
-## Optional next step: ready-output notifications
-
-Chunk-ready notifications are proposed but are not implemented in this job-path
-change or included in its canary.
-
-If added, the **crawler** should publish a durable ready marker after closing an
-output chunk. The router can consume that chunk and publish its routed chunks
-for the ingestor. A chunk must not be appended to after it is declared ready.
-This lets completed output advance while slower URLs in the same job remain
-outstanding.
-
-The offerer should not announce that crawl output is ready: it does not own the
-write-completion boundary. Whole-job completion remains useful for status, but
-should not become a barrier that holds back every completed URL. Notifications
-can accelerate discovery while durable files, checkpoints, and scanning provide
-recovery if a notification is missed. A broker is not required for this step.
-
-## Migration and validation
-
-1. Deploy API and crawler support for processing modes. Ingest manifests use
-   protocol version 2 so older workers cannot silently treat them as fetch jobs.
-   Legacy version-1 jobs without a mode remain fetch jobs.
-2. Preserve unread legacy offers and drain already-loaded normal work before
-   switching a crawler. API jobs must retain their existing checkpoints.
-3. Enable the crawler's `IPC_JOB_INGEST_ENABLED` setting. In job-only mode it
-   bypasses the legacy domain-file reader and demand-snapshot publication.
-4. Set the corresponding offerer's `job_api_url` and outstanding-work bound.
-   An empty API URL retains the legacy domain-file transport for rollback.
-5. Measure a canary before replacing the remaining workers.
-
-The staged canary used the following offerer settings; these are experimental
-values, not a claim about deployed production defaults:
-
-```yaml
-offerer:
-  job_api_url: "http://api:8081"  # Private canary API; normal API uses port 8080.
-  max_outstanding_job_urls: 2048
-  per_domain_url_cap: 512
-  scan_interval_sec: 5
-```
-
-Validation should compare high-value-domain normal QPS, total successful
-responses, job queue wait, parser/writer backlog, CPU/RAM, downstream lag, and
-errors. Separate the warmup/drain period from the timed run, and account for
-different URL mixes when comparing runs. A new transport alone does not guarantee
-that a domain reaches its rate ceiling: processing backpressure, source sharing,
-and network latency can still constrain it.
-
-## Implementation references
-
-- [API endpoints](containers/api/app.py) and [job service](containers/api/service.py)
-- [Offerer HTTP client](containers/scheduler_control/offerer/job_client.py)
-- [Offerer selection and publication](containers/scheduler_control/offerer/service.py)
-- [Shared job manifest and checkpoint contract](libs/ipc/manual_bulk_crawl.py)
-- [Crawler job admission and completion](containers/crawler/crawler/manual_bulk_crawls.py)
-- [Crawler source scheduling](containers/crawler/crawler/fair_scheduler.py)
-- [Normal JSONL pipeline](containers/crawler/crawler/pipelines.py)
-- [Existing downstream data flow](docs/03-data-flow-and-ipc.md)
+The experimental demand-snapshot path is also separate from the ordinary v1
+flow above. It adds inventory feedback and different intake gates, but still
+uses domain files. Its details are in
+[consumer-driven allocation](docs/12-consumer-demand-scheduling.md).
