@@ -204,3 +204,20 @@ TODO:
 
 None
 
+## 2026-11-24~2026-11-30
+
+**What did I accomplish last week?**
+
+1. https://github.com/NTU-CSIE5376/WebCrawler/issues/163
+2. https://github.com/NTU-CSIE5376/WebCrawler/issues/171
+
+**What will I work on this week?**
+
+Continue tune ingestor so it can sustain the high throughput.
+
+**Any blockers?**
+
+None
+
+
+
