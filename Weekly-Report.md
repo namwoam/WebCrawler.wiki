@@ -219,5 +219,22 @@ Continue tune ingestor so it can sustain the high throughput.
 
 None
 
+## 2026-11-30~2026-12-7
+
+**What did I accomplish last week?**
+
+1. https://github.com/NTU-CSIE5376/WebCrawler/issues/163
+2. https://github.com/NTU-CSIE5376/WebCrawler/issues/171
+
+**What will I work on this week?**
+
+Tune the offerer's algorithm, now it use a MPC control.
+Top 1k domain utilization improvement XX% -> YY%.
+
+**Any blockers?**
+
+None
+
+
 
 
