@@ -229,7 +229,7 @@ None
 **What will I work on this week?**
 
 Tune the offerer's algorithm, now it use a MPC control.
-There is a ossification pattern in the crawler which is yet to resolve
+There is a oscillation pattern in the crawler which is yet to resolve
 
 <img width="649" height="148" alt="Screenshot 2026-12-07 at 2 47 29 AM" src="https://github.com/user-attachments/assets/c1dc2716-177f-41bf-a9c5-70131a3ddca9" />
 
