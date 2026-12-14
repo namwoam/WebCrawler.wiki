@@ -238,6 +238,21 @@ There is a oscillation pattern in the crawler which is yet to resolve
 
 None
 
+## 2026-12-07~2026-12-14
+
+**What did I accomplish last week?**
+
+No progress due to NTU centennial night.
+
+**What will I work on this week?**
+
+Finish the crawler infra pipeline renovate
+
+
+**Any blockers?**
+
+None
+
 
 
 
