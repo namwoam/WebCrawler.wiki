@@ -158,7 +158,20 @@ Unused reservations return to the shared pool. This gives productive, high-value
 
 A Scrapy worker coordinates downloads on an event loop. CPU-intensive HTML extraction can delay the next download even when network capacity is available. I moved extraction into four parser processes per worker and bounded outstanding parse submissions to eight. Doubling the parser pool from two to four shortened the stored-page replay by 47 seconds with identical output hashes. The trade-off was real. Aggregate sampled memory rose from 601 to 955 MiB and total CPU time increased by 9%.
 
-I then moved JSON serialization and appends into a [writer process](https://github.com/NTU-CSIE5376/WebCrawler/pull/159). It groups up to eight records or 4 MiB, flushes after 50 ms, and allows two batches in flight. Acknowledgments distinguish records submitted from records actually written. The [integrated worker](https://github.com/NTU-CSIE5376/WebCrawler/pull/195) uses a soft pace of 65 request starts/s, a generation-zero garbage collection threshold of 7,000 and five-second feedback. The target of 50 QPS counts successful responses, so the two rates have different meanings.
+I then moved JSON serialization and appends into a [writer process](https://github.com/NTU-CSIE5376/WebCrawler/pull/159). It groups up to eight records or 4 MiB, flushes after 50 ms, and allows two batches in flight. Acknowledgments distinguish records submitted from records actually written.
+
+**Did ingestion compete with the crawler for CPU?** I raised the crawler container's CPU scheduling priority on the shared production host. This gave it a larger share of CPU time when several services were ready to run. I compared the 16 legacy crawlers for 30 minutes before and after the change on December 8.
+
+| CPU priority | Successful responses/s across the fleet | 30-second worker windows below 30 QPS |
+|---|---:|---:|
+| Before the change | 472.1 | 476 of 960 |
+| Higher priority | 460.6 | 535 of 960 |
+
+Higher priority did not improve throughput in this test. After the change, the median time a crawler main thread spent waiting for CPU was **1 ms per 15-second sample**. The container recorded no CPU throttling in those samples. The two windows used live traffic, so the difference cannot establish that raising priority caused the decline. The low wait time did give me a reason to look at what occupied the event loop while it had the CPU.
+
+**Could Python pause the event loop during a burst?** Parsing responses and tracking jobs create many short-lived Python objects. When Python runs cyclic garbage collection on the crawler's main thread, download callbacks wait. I [raised the generation-zero threshold](https://github.com/namwoam/WebCrawler/commit/f674801) from **700 to 7,000 net object allocations** in each crawler engine process. This lets Python do more work between collection attempts. It can also leave unreachable cycles in memory longer. I kept the older-generation thresholds unchanged and restored the original settings when the engine stopped.
+
+The [integrated worker](https://github.com/NTU-CSIE5376/WebCrawler/pull/195) also reports feedback and checks for missed jobs every five seconds. It uses a soft pace of 65 request starts/s to target 50 successful responses/s. The final eight-hour run tested these settings together, so it cannot isolate the effect of the garbage collection change.
 
 I also fixed an API memory problem uncovered by the longer trial. A request for one crawler's job inventory enumerated a parent directory with over 802,000 entries. Opening the requested partition directly brought anonymous memory to about 621 MiB ten minutes after deployment. I added a regression test that rejects a parent scan and set the [API memory limit](https://github.com/NTU-CSIE5376/WebCrawler/pull/194) to 12 GiB. During a separate December 20 validation run, anonymous memory peaked at 2.34 GiB and the API recorded zero OOM kills.
 
