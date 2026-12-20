@@ -444,13 +444,38 @@ I would start by assigning one of the 16 crawlers exclusively to the top 20 doma
 
 I would compare the shared and dedicated configurations using the same domain list, peak rates and total worker count. I would measure T20 and T100 utilization, fleet-wide successful QPS and the time the dedicated worker spends idle. If that worker is frequently idle while eligible URLs are queued, I would check how often site limits prevent downloads before dedicating more workers.
 
-### 4.2 Redesign the crawler for more predictable request timing
+### 4.2 Test a Rust downloader for more predictable request timing
 
-Scrapy’s event loop coordinates network activity, job admission and completion callbacks. A long pause in one task can delay unrelated downloads. In the revised December 18 test, a full garbage collection still took **274 ms at the median**. At 50 QPS, that spans roughly 14 average response intervals.
+In the revised December 18 test, a full Python garbage collection paused the crawler’s main thread for **274 ms at the median**. At 50 successful responses per second, that spans roughly 14 average response intervals. Can the crawler keep starting eligible requests on time while Python is busy updating jobs or collecting garbage?
 
-I would compare the current design with a prototype that runs the downloader in a separate process. Its event loop would handle network I/O, request pacing and site limits. A coordinator would manage job inventory, publish feedback and record progress. Bounded queues between the two processes would let us set how many requests can wait, how many can run and when to pause admission because downstream workers are full.
+**Proposed design.** I would move HTTP downloads into a separate Rust process for each crawler. Rust’s [native threads](https://doc.rust-lang.org/stable/std/thread/index.html) and the [blocking HTTP client ureq](https://docs.rs/ureq/latest/ureq/) let each thread handle one request at a time without routing every completion through a shared event loop. Rust uses [ownership](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) to manage memory, so the downloader would run independently of Python’s cyclic garbage collector.
 
-I would replay the same responses and site delays through both designs, then introduce a burst of job updates while downloads are active. The key test is whether the downloader keeps starting eligible requests on time. I would compare the 99th-percentile delay from eligibility to request start, 30-second windows below 30 QPS, and CPU and memory use. This would show whether isolating the event loop improves timing enough to justify the cost of transferring work between processes.
+```mermaid
+flowchart TB
+    A["Existing crawler API and Python job coordinator"] --> B["Bounded queue of scheduled requests"]
+    subgraph R["Rust downloader"]
+        B --> C["Apply shared site limits and request pacing"]
+        C --> D["Fixed pool of blocking HTTP threads"]
+    end
+    D --> E["Bounded response queue"]
+    E --> F["Existing parser pool, JSON writer and router"]
+    D --> G["Completion status and timing"]
+    G --> A
+```
+
+A slow site would occupy one thread per active request. Other threads could continue downloading from eligible sites. The Python coordinator would retain job ownership, publish feedback and record progress. The downloader could continue serving queued work during a Python pause, but it would have to slow down if the request queue emptied or the response queue filled. Bounding both queues would keep memory use under control.
+
+**How many threads?** At 50 requests per second and an average download time of 1.5 seconds, about 75 requests would be in flight on average. At 2.4 seconds, that rises to 120, the concurrency limit in the final trial. These estimates assume every request succeeds. Retries and slow responses consume additional capacity. I would test several pool sizes up to 120 threads per crawler. At that limit, 16 crawlers would run **1,920 downloader threads**, so memory use and context switching could offset the benefit.
+
+**How I would test it.** I would replay identical responses and site delays through Scrapy and the Rust prototype, then inject bursts of job updates. I would measure the 99th-percentile delay from request eligibility to download start, queue occupancy, CPU time, memory and context switches. Before testing on live traffic, I would verify that both implementations enforce the same site policies and handle redirects, timeouts and retries consistently.
+
+| Fleet metric | Eight-hour Scrapy baseline | Proposed target |
+|---|---:|---:|
+| Successful responses per second | 793.1 | At least 800 |
+| Crawlers averaging at least 50 QPS | 7 of 16 | 16 of 16 |
+| 30-second worker windows below 30 QPS | 2.34% | Below 0.1% |
+
+I would repeat the eight-hour trial with the same worker count and hardware budget, and check T20 and T100 utilization against a fixed domain list and peak reference. The case for adopting Rust depends on whether it reduces throughput dips without sacrificing priority-domain coverage or shifting the bottleneck to the Python coordinator.
 
 ## 5. Reflection
 
