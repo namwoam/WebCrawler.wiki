@@ -1,7 +1,6 @@
 # Final Report — Crawler Infrastructure: From URL Selection to Durable Ingestion
 
-**梁安哲 · R14725077 · NTU CSIE 5376 · Fall 2026**
-
+**梁安哲 (An-Che Liang) · R14725077 · NTU CSIE 5376 · Fall 2026**
 
 ## 1. Business impact
 
@@ -13,7 +12,7 @@ I led two connected projects. [#163](https://github.com/NTU-CSIE5376/WebCrawler/
 
 ![Comparison of fleet throughput and top-domain utilization across two eight-hour windows](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/fleet.png)
 
-*Figure 1. The same 16-worker fleet ran the redesign on December 19 and the legacy pipeline on December 20, from 05:00 to 13:00 Taipei time on each day. The comparison uses successful HTTP responses from scheduled crawling. Manual fetches are excluded.*
+*Figure 1. The same 16-worker fleet ran the redesign on December 19 and the legacy pipeline on December 20, from 05:00 to 13:00 Taipei time (UTC+8) on each day. The comparison uses successful HTTP responses from scheduled crawling. Manual fetches are excluded.*
 
 | Scope | Legacy QPS | Redesign QPS | Throughput gain | Legacy utilization | Redesign utilization | Utilization gain |
 |---|---:|---:|---:|---:|---:|---:|
@@ -35,11 +34,32 @@ In an earlier [six-hour integration test](https://github.com/NTU-CSIE5376/WebCra
 
 **Rollout recommendation.** Keep the legacy path available until an uninterrupted run verifies throughput, write completeness and recovery together. Database deadlocks interrupted a separate validation run. [Section 3.3](#33-fleet-trials-and-recovery) records the evidence and the follow-up.
 
+### 1.3 Other work delivered this semester
+
+Alongside the two redesigns, I shipped [ten merged changes](#32-ten-merged-contributions) across the crawler and search engine, built a [three-node crawler prototype](#28-distributed-crawler-prototype) and tested it on one million URLs. I also [moved the main database workload off the crawler host](#27-database-placement) to reduce competition for disk access.
+
 ## 2. Technical description
 
-### 2.1 One page through the proposed pipeline
+### 2.1 Why redesign both halves of the pipeline?
 
-Consider a page selected from a high-priority domain. The offerer chooses the URL, the crawler fetches it under the site's limits, and a parser extracts links. The router then sends the page result to its owner and the links to their **destination** owners. A link to another site may therefore be written by a different worker from the one that processes the page.
+The old system could have a full queue, idle download capacity and a growing ingestion backlog at the same time. Those symptoms came from two decisions about what to count. The offerer counted **domains with a queue file** to decide when a crawler needed work. The ingestor tracked **one position per folder stream** even though processing the page and processing its outgoing links had very different costs.
+
+Consider a high-value site that can serve six requests per second. Under the [legacy configuration](https://github.com/NTU-CSIE5376/WebCrawler/blob/1f40acf7a7d8fe7274cc6c3f6a73f481b4174593/containers/scheduler_control/config/control.yaml), a newly selected domain received at most 100 URLs per refill. At six requests per second, that supplies about **17 seconds of work**. The offerer slept for **60 seconds** after each cycle and could skip the next refill if enough other domains still had files. A busy crawler could therefore run out of work for that particular site. This example assumes no other queued work for the site.
+
+One successful request also creates two kinds of work. A page with 200 outgoing links produces one fetch result and potentially 200 discoveries before filtering and deduplication. The old ingestor finished the discovery pass for a folder before processing the results. A slow discovery write could delay unrelated page updates. Speeding up the crawler alone would send work into that queue faster.
+
+| Decision | Legacy pipeline | Redesign in #163 and #171 | Why it matters |
+|---|---|---|---|
+| When to refill | Count queued domains. Below 120, refill toward 200 and exclude domains that already have a file. | Read usable queue depth, successful response rates and processing pressure every cycle. Wait five seconds between decisions. | A delayed site can have a long queue while the worker still has room for other work. |
+| Which sites receive URLs | Claim at most 100 URLs per selected domain each cycle. | Allocate a worker-wide budget by demand and domain rank, with T20 and T100 reservations. | A productive site can receive more than 100 URLs. Other sites can use any unused share. |
+| How work reaches the crawler | Scheduled work arrives in per-domain files. Manual requests arrive through the API. | The offerer submits ingest jobs through the same API that accepts fetch jobs. Both modes expose progress. | The offerer can account for unfinished work after the crawler has read it. |
+| Where CPU work runs | The crawler process handles download callbacks, parsing and JSON output. | Bounded parser processes and a writer process return results and acknowledgments. | Long callbacks have less opportunity to delay new downloads. |
+| How data moves downstream | The router emits mixed JSONL. Each ingestor reads it twice, first for discoveries and then for page results. | The router batches pages and produces separate typed Parquet streams. Each consumer reads the columns it needs. | Workers avoid repeated JSON decoding and can process the two streams independently. |
+| How workers make progress | One worker processes a group of destination shards and advances one folder checkpoint. | Each discovery shard has an ordered pipeline. Content has an independent checkpoint. Cleanup waits for all required consumers. | A slow shard still limits safe cleanup, but other shards and page results can move forward. |
+
+The redesign kept three boundaries intact. The crawler still enforces site limits, crawler output still crosses the router boundary in ten-minute JSONL folders, and links still belong to the destination domain's shard. This let me test scheduling, file formats and database writes separately.
+
+**One page through the redesigned pipeline.** The offerer selects a URL and submits an ingest job. The crawler downloads the page and extracts its links. The router sends the page result to its owner and each outgoing link to the owner of its destination. A link to another site may therefore reach a different database worker from the page that exposed it.
 
 ```mermaid
 flowchart TB
@@ -72,7 +92,7 @@ flowchart TB
 
 ### 2.2 Project #163 — Keep useful work available
 
-**The original bottleneck.** The scheduler could spend 15–19 minutes between useful refills even though its configured sleep was 60 seconds. A query plan could scan millions of URL entries before selecting a few hundred domains. Fixing the query removed one delay, but it exposed another problem. A crawler could have thousands of queued URLs and still have little work it was allowed to start.
+**Why a shorter timer was insufficient.** Before [PR #133](https://github.com/NTU-CSIE5376/WebCrawler/pull/133), workers could wait 15–19 minutes between useful refills. The database could scan millions of URL entries before selecting a few hundred domains. I changed the query to stop probing once it found eligible work. In a read-only replay across 16 shards, the summed query time fell from 948.6 to 27.8 seconds with identical ordered results. This made selection faster, but the offerer still had to decide how much work each site could use.
 
 For example, 1,800 queued Wikipedia URLs do not occupy 1,800 download slots. The site has its own concurrency, delay and cooldown rules. Counting the entire queue as ready can suppress the next refill just when the crawler needs work from other domains.
 
@@ -105,9 +125,9 @@ I also fixed an API memory problem uncovered by the longer trial. A request for 
 
 ### 2.4 Project #171 — Make the database work smaller
 
-The original ingestor read a whole folder into `all_recs` before splitting it into transactions. During the memory incident, one worker's input folder could contain 10–15 GiB of JSON. Multiplying that by concurrent workers made host memory depend on the size of the backlog.
+Before the November memory fix, the ingestor read a whole folder into `all_recs` before splitting it into transactions. During the memory incident, one worker's input folder could contain 10–15 GiB of JSON. Multiplying that by concurrent workers made host memory depend on the size of the backlog.
 
-I first shipped a two-pass streaming reader. It handled discoveries before page results, flushed partial batches at folder boundaries and evicted the largest shard buffer under memory pressure. I later increased the [bounded discovery batch](https://github.com/NTU-CSIE5376/WebCrawler/pull/154) to 128,000 input records with a 2 GiB shared input budget per worker. Larger batches combined duplicate links before writing. The input budget excludes working memory such as Python objects and SQL parameters.
+I first shipped a [two-pass streaming reader](https://github.com/NTU-CSIE5376/WebCrawler/pull/153). This was the baseline for the December comparison. It handled discoveries before page results, flushed partial batches at folder boundaries and evicted the largest shard buffer under memory pressure. I later increased the [bounded discovery batch](https://github.com/NTU-CSIE5376/WebCrawler/pull/154) to 128,000 input records with a 2 GiB shared input budget per worker. Larger batches combined duplicate links before writing. The input budget excludes working memory such as Python objects and SQL parameters.
 
 ![Process memory at three input sizes and Wikipedia request throughput at four AutoThrottle targets](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/limits.png)
 
@@ -151,6 +171,28 @@ The dashboard design holds the peak fixed across the displayed 48 hours and uses
 
 Each domain can peak at a different minute. The sum of peaks is a reference for comparing how consistently we serve the cohort. It is not a simultaneous capacity guarantee. I kept this historical peak out of the offerer's hard limits so a domain can outperform its previous best.
 
+### 2.7 Database placement
+
+At the start of the semester, our [storage investigation](https://github.com/namwoam/WebCrawler/issues/1) found one host near 90% disk write utilization while the other was below 10%. I [evaluated Cassandra, CockroachDB and YugabyteDB](https://github.com/namwoam/WebCrawler/issues/3). PostgreSQL compatibility made the latter two attractive because we could retain more of the application's SQL and database tooling. My teammates carried out the initial PostgreSQL-to-YugabyteDB migration.
+
+Later, the database used four hosts, but host 2 also handled the crawler's local files. The same disk had to absorb crawler output, routing reads and database traffic. I changed the placement of the main crawler tables from **four hosts to three** so that ordinary URL reads and writes could use hosts 1, 3 and 4. I kept host 2 in the cluster for supporting data. Grouping tables by function also made the placement rule easier to maintain as traffic changed.
+
+| Function | Hosts | What runs there |
+|---|---|---|
+| Main pipeline · default placement | 1, 3, 4 | URL state, discovery writes, scoring, fetch history and other default-placement tables |
+| Support · `crawler_support` | 2 | Seven tables covering sitemap state, daily domain statistics, dropped URLs, golden-parent patrol and daily summaries |
+| Master quorum | 2, 3, 4 | Cluster metadata and coordination |
+
+I verified the placement against the running cluster on December 20. All four tablet servers remained members. Both data placements used one replica, so the three masters could maintain a metadata quorum while the loss of a tablet server could still make its data unavailable. This was a change in where disk traffic landed. Its independent effect on throughput needs a comparison with the same workload and database settings.
+
+### 2.8 Distributed crawler prototype
+
+Before the production redesign, I built and tested a separate three-node Kubernetes prototype. The question was whether many workers could coordinate requests to the same site while keeping memory bounded. I used Valkey to track work leases and coordinate site limits across workers. Each worker checked for permission immediately before issuing a request. A durable outbox held excess work once the shared queue reached 100,000 URLs.
+
+I instrumented the prototype with Prometheus, Grafana and Loki. In the [one-million-URL experiment](https://github.com/namwoam/WebCrawler/wiki/Midterm-Report#4-sustained-one-million-url-experiment), 100 Scrapy workers accounted for every submitted URL. There were **504,468 successful URLs and 495,532 failures**, with no worker restarts during the run and no pending URLs or active leases at the final audit.
+
+The experiment exposed a measurement problem. During the same 35-minute portion of the run, I measured **1,280.6 HTTP attempts/s** and **202.0 successful input URLs/s**. Robots requests, redirects, retries and failed downloads all contributed to network activity. This is why I report successful responses for the production fleet and track database progress separately. The prototype used a different workload and never served as the production baseline in Figure 1.
+
 ## 3. Project archive
 
 ### 3.1 Review map
@@ -167,12 +209,24 @@ The two tracking issues link to isolated changes for each review step. The PRs b
 
 The December 19 trial predates the rebased PR stack. A separate December 20 validation run combined [frontend revision 50b1fe6](https://github.com/namwoam/WebCrawler/commit/50b1fe6ff7c0d0316a2faea456a82c752eceb013) and [backend revision ca5bcc1](https://github.com/namwoam/WebCrawler/commit/ca5bcc1a14c48c8a40947f7aa55428bbf17a457e). The follow-up in #200 came **after** that run. The legacy input retirement and early admission release experiments were outside the benchmark configuration.
 
-### 3.2 Other contributions and operating notes
+### 3.2 Ten merged contributions
 
-- **October — API and testing.** I built the submission endpoint, migrated it to FastAPI and Uvicorn, added shared URL validation, and implemented resumable, per-crawler bulk jobs. The [merged API](https://github.com/NTU-CSIE5376/WebCrawler/pull/84) accepts up to 10,000 URLs per request, supports status and result downloads, and expires jobs after 14 days by default. I added consistent test commands and CI coverage, later extending the matrix to scheduler control.
-- **November — Site policy and recovery.** I introduced [shared site limits](https://github.com/NTU-CSIE5376/WebCrawler/pull/87), tested Wikipedia, ESPN and Yahoo, and added [exclusions and site-specific behavior](https://github.com/NTU-CSIE5376/WebCrawler/pull/130). Manual and scheduled work share the same site limits. A 429 response can pause the affected site while others continue. I reduced [candidate selection time](https://github.com/NTU-CSIE5376/WebCrawler/pull/133) from 948.6 to 27.8 seconds in a 16-shard replay with identical ordering, [batched router lookups](https://github.com/NTU-CSIE5376/WebCrawler/pull/147), and moved [exact dashboard counts](https://github.com/NTU-CSIE5376/WebSearchEngine/pull/46) into database storage. I also shipped [shard batching and connection retries](https://github.com/NTU-CSIE5376/WebCrawler/pull/124), then addressed the ingestion OOM and scorer lock contention.
-- **Database operations.** I expanded the YugabyteDB cluster to four tablet servers while retaining three masters. I separated crawler pipeline tables onto hosts 1, 3 and 4 and support tables onto host 2 to reduce contention with local crawler files. I investigated file-descriptor exhaustion, traced most sampled descriptors on host 3 to write-ahead logs, and adjusted log rollover on the three pipeline hosts. These changes affect the test environment, so comparisons across cluster configurations need a fresh baseline.
-- **December — Production validation.** I built repeatable cutovers, health checks, queue preservation and rollback around the two PR stacks. I also trimmed old test data only after checking consumer progress. The Dec 20 cleanup removed 3,063 processed folders from prior runs. No unconsumed folders were deleted.
+I merged nine PRs in WebCrawler and one in WebSearchEngine. These changes gave the team a usable API, improvements to the existing production pipeline and measurements that informed #163 and #171.
+
+| Merged PR | What I changed | Why it mattered |
+|---|---|---|
+| [WebCrawler #84](https://github.com/NTU-CSIE5376/WebCrawler/pull/84) | Built the on-demand crawl API, migrated it to FastAPI and Uvicorn, and added automated tests. | Clients can submit up to 10,000 URLs, track progress, cancel jobs and download results. Jobs expire after 14 days by default. The redesign reuses this interface. |
+| [#87](https://github.com/NTU-CSIE5376/WebCrawler/pull/87) | Centralized site policy in YAML and shared limits between scheduled and manual work. | Operators can tune a site independently. A rate-limit response pauses the affected site while other downloads continue. |
+| [#124](https://github.com/NTU-CSIE5376/WebCrawler/pull/124) | Grouped records by shard before batching and retried connection failures during transaction execution. | Workers can recover from a disconnect before commit without automatically replaying an uncertain commit. |
+| [#130](https://github.com/NTU-CSIE5376/WebCrawler/pull/130) | Enforced domain exclusions and tuned ESPN and Yahoo request policies. | Reduced work on excluded sites and tested useful article retrieval alongside request rates. |
+| [#133](https://github.com/NTU-CSIE5376/WebCrawler/pull/133) | Shortened candidate searches and published each domain batch as soon as it was ready. | The replay returned the same ordered candidates on all 16 shards with 97% less total selection time. |
+| [#147](https://github.com/NTU-CSIE5376/WebCrawler/pull/147) | Batched parent-score queries and cached routing decisions per router. | Router 7 processed 104.99 input records/s versus 50.55 in the baseline windows. |
+| [#153](https://github.com/NTU-CSIE5376/WebCrawler/pull/153) | Replaced whole-folder buffering with bounded streaming and added container memory limits. | On 400,000 input records, peak process memory fell from 901 to 137 MiB in the replay. |
+| [#154](https://github.com/NTU-CSIE5376/WebCrawler/pull/154) | Increased bounded discovery batches and separated the record and memory limits. | More repeated links could be combined before each database write while the reader retained a finite budget. |
+| [#155](https://github.com/NTU-CSIE5376/WebCrawler/pull/155) | Selected the final scoring candidates before locking them and bounded the statement duration. | The scorer stopped holding locks on candidates it would discard, reducing one source of interference with ingestion. |
+| [WebSearchEngine #46](https://github.com/NTU-CSIE5376/WebSearchEngine/pull/46) | Moved exact crawler counts into YugabyteDB's storage layer. | On shard 62 the hourly query returned identical totals in 4.02 seconds versus 12.99 seconds. |
+
+The [weekly reports](https://github.com/namwoam/WebCrawler/wiki/Weekly-Report) and [midterm report](https://github.com/namwoam/WebCrawler/wiki/Midterm-Report) document the earlier experiments. For the December trials, I built health checks, queue preservation and rollback around the two PR stacks. After checking consumer progress, I removed 3,063 processed folders from prior runs without deleting unconsumed folders.
 
 The [system architecture](https://github.com/NTU-CSIE5376/WebCrawler/blob/1f40acf7a7d8fe7274cc6c3f6a73f481b4174593/docs/01-system-architecture.md), [file contracts](https://github.com/NTU-CSIE5376/WebCrawler/blob/1f40acf7a7d8fe7274cc6c3f6a73f481b4174593/docs/03-data-flow-and-ipc.md), [database schema](https://github.com/NTU-CSIE5376/WebCrawler/blob/1f40acf7a7d8fe7274cc6c3f6a73f481b4174593/docs/04-sql-schema-design.md) and [monitoring guide](https://github.com/NTU-CSIE5376/WebCrawler/blob/1f40acf7a7d8fe7274cc6c3f6a73f481b4174593/docs/07-grafana-loki-observability.md) document the baseline. The [split ingestion guide](https://github.com/namwoam/WebCrawler/blob/d9044c89ff38e34104c76d9c0724259adfacd24c/docs/18-split-ingestion.md) covers checkpoint ownership, migration and failure handling for the proposed backend.
 
