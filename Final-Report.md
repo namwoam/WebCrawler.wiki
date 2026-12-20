@@ -479,11 +479,11 @@ I would repeat the eight-hour trial with the same worker count and hardware budg
 
 ## 5. Reflection
 
-The eight-hour comparison changed how I judge a scheduler. The fleet completed 7.15 million more successful requests, but the most useful finding was where those requests went. The top 100 domains accounted for 3.16 million of the additional responses. Holding the domain list and peak rates fixed let me see that the fleet served priority sites more consistently across all eight hours, even as overall throughput eased toward midday.
+This semester, I learned how difficult it is to get software to use the full potential of the hardware it runs on. I would open `htop` and check our monitoring dashboards, expecting to find an obvious bottleneck. The CPU had cycles to spare, memory was available, and both network traffic and disk I/O were well below capacity. Yet the crawler was still slower than I expected.
 
-I also changed how I approach optimization. I spent time building a more sophisticated scheduler before I could reliably distinguish a worker waiting for URLs from one waiting for permission to download them. The simpler refill decision became possible once I improved the feedback. The same lesson applied to ingestion. Separating discovery and content exposed which work was behind, and measuring through commit showed how much of a faster SQL statement actually reached the end of the transaction.
+The most revealing measurement came from timing a single callback. On one crawler, a callback scheduled to run after 20 milliseconds took nearly 295 milliseconds to start. Python’s garbage collector occupied the main thread for most of that delay. Other CPU cores were available, but they could not run a callback that had to wait for that particular thread. That was when I understood why the machine could look underused while the crawler struggled to keep up.
 
-Finally, I learned to treat recovery as part of the experiment. An early version of my success criterion was that every checkpoint reached the cutoff. A worker can do that while skipping failed writes. I would now ask for a record of what the system persisted, what it skipped and what remains recoverable before calling a migration complete.
+The experience changed how I approach software architecture. I now start by tracing a request through each subsystem, measuring the cost of individual operations and asking where the request spends time waiting. Making sense of those measurements takes more than knowing how to use a profiler. It also takes an understanding of how the operating system schedules threads, how the network delivers data, and how the language runtime manages memory. Those details shape my decisions about which operations can safely share a thread, which should run independently, and where additional hardware would actually help.
 
 ## 6. Feedback
 
