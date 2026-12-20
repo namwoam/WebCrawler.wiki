@@ -156,9 +156,27 @@ Unused reservations return to the shared pool. This gives productive, high-value
 
 ### 2.3 Project #163 — Free the crawler to download
 
-A Scrapy worker coordinates downloads on an event loop. CPU-intensive HTML extraction can delay the next download even when network capacity is available. I moved extraction into four parser processes per worker and bounded outstanding parse submissions to eight. Doubling the parser pool from two to four shortened the stored-page replay by 47 seconds with identical output hashes. The trade-off was real. Aggregate sampled memory rose from 601 to 955 MiB and total CPU time increased by 9%.
+#### Why the crawler uses an event loop
 
-I then moved JSON serialization and appends into a [writer process](https://github.com/NTU-CSIE5376/WebCrawler/pull/159). It groups up to eight records or 4 MiB, flushes after 50 ms, and allows two batches in flight. Acknowledgments distinguish records submitted from records actually written.
+Most of a download is spent waiting for a remote server. Each of our 16 Python crawler processes runs its own **event loop**, managed by Twisted’s *reactor* for Scrapy. The loop waits for events such as a socket becoming readable or a timer expiring. It then runs a short function, called a **callback**, to handle each event. While one site is sending a page, the same thread can start a request to another site or handle a response that has already arrived. This lets each worker manage up to 120 concurrent requests in the final trial without dedicating a thread to every request.
+
+**Expected behavior.** When a response arrives, the worker should quickly pass the page to a parser and return to the loop. As soon as capacity and site policy allow, it can start another download. A slow response from one site should leave the worker free to make progress on other sites.
+
+**What can go wrong.** The loop runs one callback at a time on its main thread. If that thread is busy for 100 ms, the operating system can still receive data, but the crawler has to wait to act on it. The example below shows two sites responding at exactly the same times in both cases.
+
+![Two responses arrive at 20 and 40 ms. With the event loop busy, their callbacks begin at 100 and 105 ms.](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/event-loop.png)
+
+*Figure 3. Illustrative timing with five milliseconds per callback. Site A waits 80 ms. Site B waits 60 ms for the loop to resume and another 5 ms for A’s callback to finish. The production probe below measures timer delays, not network arrival times.*
+
+Repeated pauses can produce a dip followed by a burst. While the loop is busy, it records fewer completions and starts fewer replacement requests. When it resumes, it can process several waiting responses in quick succession. The burst can make the average look healthy while individual 30-second windows still fall below our target.
+
+#### Keeping the main thread available
+
+I moved CPU-intensive HTML extraction into four parser processes per worker and bounded outstanding parse submissions to eight. Doubling the parser pool from two to four shortened the stored-page replay by 47 seconds with identical output hashes. The trade-off was real. Aggregate sampled memory rose from 601 to 955 MiB and total CPU time increased by 9%.
+
+I then moved JSON serialization and appends into a [writer process](https://github.com/NTU-CSIE5376/WebCrawler/pull/159). It groups up to eight records or 4 MiB, flushes after 50 ms, and allows two batches in flight. When a parser or writer finishes, it schedules a short callback on the event loop. The worker can continue downloading while those processes work. The queue limits also keep a slow parser or writer from consuming unbounded memory.
+
+#### Testing CPU contention
 
 **Did ingestion compete with the crawler for CPU?** I raised the crawler container's CPU scheduling priority on the shared production host. This gave it a larger share of CPU time when several services were ready to run. I compared the 16 legacy crawlers for 30 minutes before and after the change on December 8.
 
@@ -183,7 +201,12 @@ The split did not resolve the throughput swings. Fleet throughput averaged **417
 
 I [raised Python’s generation-zero threshold](https://github.com/namwoam/WebCrawler/commit/f674801) from **700 to 7,000 net allocations**. I chose a tenfold increase to give the engine more room to process a burst before triggering another scan, while keeping automatic collection enabled. The trade-off is that unreachable cycles can occupy memory longer. I kept the older-generation thresholds unchanged and restored the original settings at shutdown. The experiment tested one higher threshold and did not establish an optimum.
 
-**What changed in production.** I compared two 30-minute runs on December 18. Each used 16 crawlers, four parser processes per crawler and a limit of 12,000 active jobs per crawler. Alongside the higher threshold, I moved feedback and periodic job checks to five-second intervals, raised the soft pace from 55 to 65 request starts per second and allowed queued requests to catch up after a short delay. Both runs counted successful scheduled HTTP responses.
+**How I reduced interruptions.** Alongside the higher collection threshold, I made two changes to reduce work on the loop and help it recover after a pause.
+
+- New jobs wake the crawler when they arrive. The worker checks for missed notifications and publishes feedback every five seconds, so it can respond promptly without repeatedly scanning for new work.
+- I raised the soft pace from 55 to 65 request starts per second. After a pause, requests already waiting can recover up to three missed start opportunities. Idle time earns no credit for future bursts, and site limits still apply.
+
+**What changed in production.** I compared two 30-minute runs on December 18. Each used 16 crawlers, four parser processes per crawler and a limit of 12,000 active jobs per crawler. Both runs counted successful scheduled HTTP responses.
 
 | Metric | Earlier settings | [Revised settings](https://github.com/NTU-CSIE5376/WebCrawler/pull/195) |
 |---|---:|---:|
@@ -193,7 +216,7 @@ I [raised Python’s generation-zero threshold](https://github.com/namwoam/WebCr
 | 99th-percentile callback delay | 111.4 ms | **85.7 ms** |
 | Mean callback delay | 10.3 ms | 14.1 ms |
 
-**Fleet throughput rose 38.6%, and the number of low-throughput windows fell 81.1%.** The longest delays became less severe even as the average callback ran later. I kept the revised settings for the [final eight-hour run](#33-fleet-trials-and-recovery), which sustained 793.1 QPS. Because the settings changed together on live traffic, the comparison cannot tell us how much of the gain came from garbage collection alone.
+**Fleet throughput rose 38.6%, and the number of low-throughput windows fell 81.1%.** The 99th-percentile delay fell even as the average callback ran later. The changes reduced the frequency of throughput dips, but 23 windows still fell below 30 QPS. I kept the revised settings for the [final eight-hour run](#33-fleet-trials-and-recovery), which sustained 793.1 QPS. Because the settings changed together on live traffic, the comparison cannot tell us how much of the gain came from garbage collection alone.
 
 #### Reducing API memory use
 
@@ -207,7 +230,7 @@ I first shipped a [two-pass streaming reader](https://github.com/NTU-CSIE5376/We
 
 ![Process memory at three input sizes and Wikipedia request throughput at four AutoThrottle targets](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/limits.png)
 
-*Figure 3. Left, the initial [streaming benchmark](https://github.com/NTU-CSIE5376/WebCrawler/pull/153). Right, [four Wikipedia experiments](https://github.com/NTU-CSIE5376/WebCrawler/pull/87) with disjoint samples. Both experiments helped choose limits. Increasing the AutoThrottle target beyond eight produced no additional throughput.*
+*Figure 4. Left, the initial [streaming benchmark](https://github.com/NTU-CSIE5376/WebCrawler/pull/153). Right, [four Wikipedia experiments](https://github.com/NTU-CSIE5376/WebCrawler/pull/87) with disjoint samples. Both experiments helped choose limits. Increasing the AutoThrottle target beyond eight produced no additional throughput.*
 
 For #171, I separated the work by what a record means. A **discovery** says that a link points to a URL. Repeated links can be aggregated while preserving counts, the first nonempty anchor and the highest-scoring parent. A **content result** describes a fetch. It carries status, history and counters whose order matters. Each path now has a dedicated worker and SQL implementation, with shared connection and transaction handling.
 
