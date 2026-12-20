@@ -1,8 +1,7 @@
 # Final Report — Crawler Infrastructure: From URL Selection to Durable Ingestion
 
-**Andre Liang (@namwoam) · R14725077 · NTU CSIE 5376 · Fall 2026**
+**梁安哲 · R14725077 · NTU CSIE 5376 · Fall 2026**
 
-Reporting through December 20, 2026. Times are in Taipei time (UTC+8).
 
 ## 1. Business impact
 
