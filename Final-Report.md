@@ -436,17 +436,21 @@ All rates are successful responses per second. The [hourly counts](https://raw.g
 
 ## 4. Potential projects
 
-### 4.1 Make recovery safe before the next rollout
+### 4.1 Dedicate crawler capacity to high-value domains
 
-Give each pipeline run exclusive ownership of its input range across container restarts. Test a restart during a database write, during handoff and during rollback. Record skipped batches in a durable recovery queue with enough information to replay them safely. The acceptance test should account for every input as committed, intentionally filtered, or pending recovery.
+The offerer reserves URLs for high-value domains, but those URLs still compete with other sites for download slots and processing time. In the final run’s last complete dashboard hour, the top 20 domains reached **29.42% utilization** against their observed peaks. Could dedicated crawler capacity bring them closer to our 60% target?
 
-### 4.2 Establish sustainable capacity and cost
+I would start by assigning one of the 16 crawlers exclusively to the top 20 domains. The offerer would route scheduled jobs for those domains to that worker and keep the other 15 workers available for the remaining sites. All workers would continue to enforce the same shared site limits. The main risk is idle capacity when the priority sites are slow or have too few eligible URLs.
 
-Repeat the 12-hour trial after reconciling the checkpoints. Compare both pipelines on identical captured input and the same database placement. Report successful responses, persisted pages, distinct discoveries, skipped writes, CPU time and storage bytes per million records. Test the two-times ingestion target with an existing backlog and time the last owner to finish. This separates spare capacity from time spent waiting for the crawler.
+I would compare the shared and dedicated configurations using the same domain list, peak rates and total worker count. I would measure T20 and T100 utilization, fleet-wide successful QPS and the time the dedicated worker spends idle. If that worker is frequently idle while eligible URLs are queued, I would check how often site limits prevent downloads before dedicating more workers.
 
-### 4.3 Connect scheduling decisions to search value
+### 4.2 Redesign the crawler for more predictable request timing
 
-Run the refill strategies against a frozen domain cohort, with the same site policies and utilization denominator. Track T20 and T100 utilization alongside fresh pages admitted to the index. A useful next experiment would measure how often the additional high-priority pages later appear in the evaluation set. That would connect the infrastructure work to the scorer and indexing teams' objectives.
+Scrapy’s event loop coordinates network activity, job admission and completion callbacks. A long pause in one task can delay unrelated downloads. In the revised December 18 test, a full garbage collection still took **274 ms at the median**. At 50 QPS, that spans roughly 14 average response intervals.
+
+I would compare the current design with a prototype that runs the downloader in a separate process. Its event loop would handle network I/O, request pacing and site limits. A coordinator would manage job inventory, publish feedback and record progress. Bounded queues between the two processes would let us set how many requests can wait, how many can run and when to pause admission because downstream workers are full.
+
+I would replay the same responses and site delays through both designs, then introduce a burst of job updates while downloads are active. The key test is whether the downloader keeps starting eligible requests on time. I would compare the 99th-percentile delay from eligibility to request start, 30-second windows below 30 QPS, and CPU and memory use. This would show whether isolating the event loop improves timing enough to justify the cost of transferring work between processes.
 
 ## 5. Reflection
 
