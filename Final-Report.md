@@ -36,7 +36,7 @@ In an earlier [six-hour integration test](https://github.com/NTU-CSIE5376/WebCra
 
 ### 1.3 Other work delivered this semester
 
-Alongside the two redesigns, I shipped [ten merged changes](#32-ten-merged-contributions) across the crawler and search engine, built a [three-node crawler prototype](#28-distributed-crawler-prototype) and tested it on one million URLs. I also [moved the main database workload off the crawler host](#27-database-placement) to reduce competition for disk access.
+Alongside the two redesigns, I shipped [ten merged changes](#32-ten-merged-contributions) across the crawler and search engine. I also [moved the main database workload off the crawler host](#27-database-placement) to reduce competition for disk access.
 
 ## 2. Technical description
 
@@ -185,14 +185,6 @@ Later, the database used four hosts, but host 2 also handled the crawler's local
 
 I verified the placement against the running cluster on December 20. All four tablet servers remained members. Both data placements used one replica, so the three masters could maintain a metadata quorum while the loss of a tablet server could still make its data unavailable. This was a change in where disk traffic landed. Its independent effect on throughput needs a comparison with the same workload and database settings.
 
-### 2.8 Distributed crawler prototype
-
-Before the production redesign, I built and tested a separate three-node Kubernetes prototype. The question was whether many workers could coordinate requests to the same site while keeping memory bounded. I used Valkey to track work leases and coordinate site limits across workers. Each worker checked for permission immediately before issuing a request. A durable outbox held excess work once the shared queue reached 100,000 URLs.
-
-I instrumented the prototype with Prometheus, Grafana and Loki. In the [one-million-URL experiment](https://github.com/namwoam/WebCrawler/wiki/Midterm-Report#4-sustained-one-million-url-experiment), 100 Scrapy workers accounted for every submitted URL. There were **504,468 successful URLs and 495,532 failures**, with no worker restarts during the run and no pending URLs or active leases at the final audit.
-
-The experiment exposed a measurement problem. During the same 35-minute portion of the run, I measured **1,280.6 HTTP attempts/s** and **202.0 successful input URLs/s**. Robots requests, redirects, retries and failed downloads all contributed to network activity. This is why I report successful responses for the production fleet and track database progress separately. The prototype used a different workload and never served as the production baseline in Figure 1.
-
 ## 3. Project archive
 
 ### 3.1 Review map
@@ -211,7 +203,7 @@ The December 19 trial predates the rebased PR stack. A separate December 20 vali
 
 ### 3.2 Ten merged contributions
 
-I merged nine PRs in WebCrawler and one in WebSearchEngine. These changes gave the team a usable API, improvements to the existing production pipeline and measurements that informed #163 and #171.
+I authored [ten merged PRs](https://github.com/search?q=is%3Apr+is%3Amerged+org%3ANTU-CSIE5376+author%3Anamwoam&type=pullrequests) across the course repositories, nine in WebCrawler and one in WebSearchEngine. These changes gave the team a usable API, improvements to the existing production pipeline and measurements that informed #163 and #171.
 
 | Merged PR | What I changed | Why it mattered |
 |---|---|---|
