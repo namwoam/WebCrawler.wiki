@@ -210,9 +210,27 @@ The crawlers ran CPython 3.12. It uses two mechanisms to reclaim objects.
 
 For example, suppose the net count reaches 700 for the first time after 1,000 allocations and 300 deallocations. The next allocation takes it to 701 and crosses the original threshold. With the revised threshold, the count would have to reach 7,001. A crawler can process many URLs without crossing the threshold, or cross it while preparing one large job.
 
-**How much does Python scan?** New tracked objects start in generation 0. Those that survive a collection move to an older generation. CPython usually examines the youngest objects. As collections accumulate, it can include generation 1 and eventually generation 2, which covers all three generations. CPython also checks how much the long-lived population has grown before automatically starting a full collection. A large scan can occupy the crawler thread even if it finds little garbage. [Python 3.12 GC thresholds](https://docs.python.org/3.12/library/gc.html#gc.set_threshold) · [Generation selection](https://github.com/python/cpython/blob/3.12/Modules/gcmodule.c#L1336-L1385)
+#### Why changing 700 to 7,000 could affect a full collection
 
-**Why I tested 7,000.** The crawler repeatedly builds temporary job lists, per-domain dictionaries and counters while keeping thousands of active jobs in memory. I [changed the thresholds](https://github.com/namwoam/WebCrawler/commit/f674801) from `(700, 10, 10)` to `(7000, 10, 10)` to give temporary objects more time to disappear through reference counting before the next scan. This can also leave unreachable cycles in memory longer. I kept automatic collection enabled and restored the original thresholds at shutdown. The tenfold increase was an experiment. The best threshold remains an open question.
+**The first threshold affects how quickly the collector reaches older objects.** Each crawler could hold up to 12,000 active jobs. When it checked those jobs, it built a temporary list with `list(self.jobs.items())`. The list could disappear as soon as the check finished. The worker still needed the jobs, their pending URL sets and the domain queues for future downloads. This combination of short-lived allocations and long-lived state made the frequency of scans important.
+
+CPython 3.12 groups tracked objects by the collections they have survived. Consider one job that stays active through several scans.
+
+- **Generation 0 contains new objects.** The job and the temporary list both start here. If the check finishes before the next scan, reference counting can release the list immediately. A young collection examines the remaining tracked objects in generation 0 and promotes survivors such as the active job to generation 1.
+- **Generation 1 contains survivors of young collections.** Subsequent generation-0 scans can skip the job. A generation-1 collection examines both generations 0 and 1. If the job is still active, it moves to generation 2.
+- **Generation 2 contains long-lived survivors.** A full collection examines all three generations. The job stays in generation 2 as long as it remains tracked and reachable. Python spends time examining it even when there is nothing to reclaim.
+
+![The three CPython generations and the measured median pause for each type of collection.](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/gc-generations.png)
+
+*Figure 4. Each bar spans the generations included in a scan. A full collection took about 27 times as long as a young collection at the median in the revised production run.*
+
+**How the three thresholds interact.** In the original settings, `(700, 10, 10)`, the first number counts net allocations. The other two count collections. Each generation-0 collection advances the counter for generation 1. Once that counter exceeds 10, the next automatic scan can include generation 1. Each generation-1 collection in turn advances the counter for generation 2. Before a full scan, CPython also checks how much the long-lived population has grown. [Python 3.12 GC thresholds](https://docs.python.org/3.12/library/gc.html#gc.set_threshold) · [Collection counters](https://github.com/python/cpython/blob/3.12/Modules/gcmodule.c#L1140-L1149) · [Generation selection](https://github.com/python/cpython/blob/3.12/Modules/gcmodule.c#L1336-L1385)
+
+**Why I tested 7,000.** Imagine a burst that raises the net count from zero to 1,000 before the callback releases its temporary objects. With the original threshold, allocation 701 can schedule a scan while the temporary list is still in use. With `(7000, 10, 10)`, that same burst stays below the threshold. The callback has time to finish and release the list, which brings the count back down.
+
+That was the reason for [changing only the first threshold](https://github.com/namwoam/WebCrawler/commit/f674801). Fewer young collections can slow the advance of both older counters, sparing the event loop some expensive scans of active jobs. The trade-off is that unreachable cycles may occupy memory longer. A tenfold increase in the threshold does not guarantee ten times fewer collections. The actual frequency depends on how long objects remain alive.
+
+**Why a pause matters at 50 QPS.** At the target rate, a worker completes one response every 20 ms on average. The median full scan lasted 274.1 ms, roughly 14 such intervals. Network data can arrive during that time, but the loop cannot process it or start replacement requests until it resumes. Some completions can catch up afterward, so those 14 intervals describe the scale of the interruption rather than a count of lost requests.
 
 #### Where the crawler spent time during delays
 
@@ -234,7 +252,7 @@ These durations include work that happens inside a call. For example, a refill c
 
 ![A full collection on crawler 0 overlapped 251.76 ms of a 274.96 ms callback delay.](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/gc-timing.png)
 
-*Figure 4. Measured on crawler 0 after tuning. Collection began before the timer was due. Only the part after 20 ms contributed to the measured delay.*
+*Figure 5. Measured on crawler 0 after tuning. Collection began before the timer was due. Only the part after 20 ms contributed to the measured delay.*
 
 | Revised run, all 16 workers | Main-thread collections | Median duration | P99 duration |
 |---|---:|---:|---:|
@@ -260,8 +278,10 @@ All 388 full collections overlapped a timer delay above 100 ms. Together they ov
 | 30-second worker windows below 30 QPS | 122 of 960 | **23 of 960** |
 | 99th-percentile callback delay | 111.4 ms | **85.7 ms** |
 | Mean callback delay | 10.3 ms | 14.1 ms |
+| Timer observations over 100 ms late | 10,803 of 950,359 | 4,880 of 844,819 |
+| Cumulative delay in those observations, all 16 workers | 2,069.6 s | 706.5 s |
 
-**Fleet throughput rose 38.6%, and the number of low-throughput windows fell 81.1%.** The 99th-percentile delay fell even as the average callback ran later. The changes reduced the frequency of throughput dips, but 23 windows still fell below 30 QPS. I kept the revised settings for the [final eight-hour run](#33-fleet-trials-and-recovery), which sustained 793.1 QPS. Because the settings changed together on live traffic, the comparison cannot tell us how much of the gain came from garbage collection alone.
+**Fleet throughput rose 38.6%, and the number of low-throughput windows fell 81.1%.** Cumulative delay in observations more than 100 ms late fell **65.9%**, even as the average callback ran later. The changes reduced the frequency of throughput dips, but 23 windows still fell below 30 QPS. I kept the revised settings for the [final eight-hour run](#33-fleet-trials-and-recovery), which sustained 793.1 QPS. Because the settings changed together on live traffic, the comparison cannot tell us how much of the gain came from garbage collection alone.
 
 #### Reducing API memory use
 
@@ -275,7 +295,7 @@ I first shipped a [two-pass streaming reader](https://github.com/NTU-CSIE5376/We
 
 ![Process memory at three input sizes and Wikipedia request throughput at four AutoThrottle targets](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/limits.png)
 
-*Figure 5. Left, the initial [streaming benchmark](https://github.com/NTU-CSIE5376/WebCrawler/pull/153). Right, [four Wikipedia experiments](https://github.com/NTU-CSIE5376/WebCrawler/pull/87) with disjoint samples. Both experiments helped choose limits. Increasing the AutoThrottle target beyond eight produced no additional throughput.*
+*Figure 6. Left, the initial [streaming benchmark](https://github.com/NTU-CSIE5376/WebCrawler/pull/153). Right, [four Wikipedia experiments](https://github.com/NTU-CSIE5376/WebCrawler/pull/87) with disjoint samples. Both experiments helped choose limits. Increasing the AutoThrottle target beyond eight produced no additional throughput.*
 
 For #171, I separated the work by what a record means. A **discovery** says that a link points to a URL. Repeated links can be aggregated while preserving counts, the first nonempty anchor and the highest-scoring parent. A **content result** describes a fetch. It carries status, history and counters whose order matters. Each path now has a dedicated worker and SQL implementation, with shared connection and transaction handling.
 
