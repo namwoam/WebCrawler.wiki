@@ -485,6 +485,8 @@ The most revealing measurement came from timing a single callback. On one crawle
 
 The experience changed how I approach software architecture. I now start by tracing a request through each subsystem, measuring the cost of individual operations and asking where the request spends time waiting. Making sense of those measurements takes more than knowing how to use a profiler. It also takes an understanding of how the operating system schedules threads, how the network delivers data, and how the language runtime manages memory. Those details shape my decisions about which operations can safely share a thread, which should run independently, and where additional hardware would actually help.
 
+> **In HPC, every second counts. In engineering, knowing which second is worth saving matters even more.**
+
 ## 6. Feedback
 
 **1. Spend the first two weeks understanding the system.** I recommend setting aside the first two weeks entirely for reading the code and learning how the components work together. During that time, I would hold off on proposing or implementing changes. A good starting point is to trace one URL from selection through crawling and ingestion to indexing. By the end of the second week, each team member should be able to explain what each component does, why it works that way, and how a change in one place could affect the rest of the system.
