@@ -485,6 +485,14 @@ The most revealing measurement came from timing a single callback. On one crawle
 
 The experience changed how I approach software architecture. I now start by tracing a request through each subsystem, measuring the cost of individual operations and asking where the request spends time waiting. Making sense of those measurements takes more than knowing how to use a profiler. It also takes an understanding of how the operating system schedules threads, how the network delivers data, and how the language runtime manages memory. Those details shape my decisions about which operations can safely share a thread, which should run independently, and where additional hardware would actually help.
 
+Looking back, the time I spent on each optimization was a poor predictor of how much it would help the fleet. Three experiments taught me that lesson.
+
+- I spent much of my time refining a mixed-integer programming (MIP) model to plan several refills ahead. In our production trials, a simpler binary decision about whether to send more work performed better.
+- I raised the crawler’s CPU priority and later moved ingestion to a separate host. Neither experiment produced a clear improvement in throughput.
+- I raised Python’s garbage collection threshold, reduced how often the crawler polled for jobs and published feedback, and adjusted how it paced requests. Together, those changes raised fleet throughput from 572.83 to 794.15 successful responses per second, a **38.6% increase**.
+
+I still value every second of computation we can save. I now weigh that saving against the engineering time it takes and the difference it makes to the people using the system.
+
 > **In HPC, every second counts. In engineering, knowing which second is worth saving matters even more.**
 
 ## 6. Feedback
