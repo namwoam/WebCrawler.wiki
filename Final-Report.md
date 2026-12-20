@@ -4,11 +4,15 @@
 
 ## 1. Business impact
 
-Over eight matched hours, the 16-crawler fleet delivered **53.6% more successful responses** with the redesign than with the legacy pipeline. The largest gains were on the sites we prioritized. Successful response rates rose to **5.54×** the baseline for the top 20 domains and **5.96×** for the top 100.
+**The fleet could deliver 68.52 million successful HTTP responses per day.** In the final eight-hour production run, all 16 crawlers reported every minute and completed **22,841,501 successful requests** at **793.1 QPS**, or **99.1%** of the 800 QPS fleet target. Sustaining that rate for 24 hours would yield 22,841,501 × 3 = **68,524,503 responses**. This projection assumes similar traffic and uninterrupted operation. It includes repeat visits and excludes manual fetches. The number of unique pages added to the index requires a separate measurement.
+
+In an earlier comparison over eight matched hours, the 16-crawler fleet delivered **53.6% more successful responses** with the redesign than with the legacy pipeline. The largest gains were on the sites we prioritized. Successful response rates rose to **5.54×** the baseline for the top 20 domains and **5.96×** for the top 100.
 
 I led two connected projects. [#163](https://github.com/NTU-CSIE5376/WebCrawler/issues/163) changed how the fleet selects, schedules and processes requests. [#171](https://github.com/NTU-CSIE5376/WebCrawler/issues/171) redesigned how the resulting pages and links reach the database. Both projects have run on production traffic and are awaiting merge.
 
 ### 1.1 Fleet throughput and top-domain utilization
+
+The matched morning comparison below measures the performance gain over legacy. The [final evening run](#33-fleet-trials-and-recovery) supplies the daily volume estimate. The two experiments covered different hours and used different revisions.
 
 ![Comparison of fleet throughput and top-domain utilization across two eight-hour windows](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/fleet.png)
 
@@ -32,7 +36,7 @@ One fetched page can produce hundreds of outgoing links. A faster crawler only h
 
 In an earlier [six-hour integration test](https://github.com/NTU-CSIE5376/WebCrawler/issues/171), the backend checkpointed **632.17 million discoveries and 4.83 million content records**. All 256 discovery shards and 16 content workers reached the final checkpoint 5 minutes 29 seconds after cutoff. In a separate [fixed-backlog test](https://github.com/NTU-CSIE5376/WebCrawler/pull/176), they processed **97,900 discovery inputs/s** with real database writes. That test started with routed data and excluded routing time.
 
-**Rollout recommendation.** Keep the legacy path available until an uninterrupted run verifies throughput, write completeness and recovery together. Database deadlocks interrupted a separate validation run. [Section 3.3](#33-fleet-trials-and-recovery) records the evidence and the follow-up.
+**Final run and rollout.** Ingestion typically trailed by two eligible 10-minute buckets. All 16 owners finished draining and the controller restored the legacy pipeline about 33 minutes after cutoff. No ingestion batch errors appeared in the trial logs. I recommend keeping the rollback path available until we can account for every input even when a database transaction fails.
 
 ### 1.3 Other work delivered this semester
 
@@ -199,7 +203,7 @@ The two tracking issues link to isolated changes for each review step. The PRs b
 | #171 · Scheduling | [#174](https://github.com/NTU-CSIE5376/WebCrawler/pull/174) → [#175](https://github.com/NTU-CSIE5376/WebCrawler/pull/175) → [#176](https://github.com/NTU-CSIE5376/WebCrawler/pull/176) | Nonblocking writes, staged aggregation and dedicated shard pipelines |
 | #171 · Integration | [#197](https://github.com/NTU-CSIE5376/WebCrawler/pull/197) → [#172](https://github.com/NTU-CSIE5376/WebCrawler/pull/172) → [#200](https://github.com/NTU-CSIE5376/WebCrawler/pull/200) | Page batching, folder readiness and handling exhausted retries |
 
-The December 19 trial predates the rebased PR stack. A separate December 20 validation run combined [frontend revision 50b1fe6](https://github.com/namwoam/WebCrawler/commit/50b1fe6ff7c0d0316a2faea456a82c752eceb013) and [backend revision ca5bcc1](https://github.com/namwoam/WebCrawler/commit/ca5bcc1a14c48c8a40947f7aa55428bbf17a457e). The follow-up in #200 came **after** that run. The legacy input retirement and early admission release experiments were outside the benchmark configuration.
+The December 19 trial predates the rebased PR stack. The final eight-hour run combined [frontend revision 50b1fe6](https://github.com/namwoam/WebCrawler/commit/50b1fe6ff7c0d0316a2faea456a82c752eceb013) with [backend revision d9044c8](https://github.com/namwoam/WebCrawler/commit/d9044c89ff38e34104c76d9c0724259adfacd24c), including #200. The legacy input retirement and early admission release experiments were outside the benchmark configuration.
 
 ### 3.2 Ten merged contributions
 
@@ -224,6 +228,30 @@ The [system architecture](https://github.com/NTU-CSIE5376/WebCrawler/blob/1f40ac
 
 ### 3.3 Fleet trials and recovery
 
+#### Final eight-hour production run
+
+The measurement ran from **December 20 at 16:36:30 to December 21 at 00:36:30** Taipei time, after warmup. The controller counted scheduled HTTP 2xx responses across all 16 crawlers for 480 consecutive minutes.
+
+| Hour starting (Taipei) | Successful responses | Fleet QPS |
+|---|---:|---:|
+| Dec 20, 16:36:30 | 2,907,091 | 807.5 |
+| Dec 20, 17:36:30 | 2,827,731 | 785.5 |
+| Dec 20, 18:36:30 | 2,826,575 | 785.2 |
+| Dec 20, 19:36:30 | 2,841,548 | 789.3 |
+| Dec 20, 20:36:30 | 2,853,833 | 792.7 |
+| Dec 20, 21:36:30 | 2,849,230 | 791.5 |
+| Dec 20, 22:36:30 | 2,861,735 | 794.9 |
+| Dec 20, 23:36:30 | 2,873,758 | 798.3 |
+| **Eight hours** | **22,841,501** | **793.1** |
+
+Throughput fell after the first hour, then recovered to 798.3 QPS in the last hour. The fleet average was close to target, but only **7 of 16 crawlers** averaged at least 50 QPS. Across the fleet, 359 of 15,360 non-overlapping 30-second windows (2.34%) fell below 30 QPS.
+
+During the last complete dashboard hour (23:00–00:00), T20 delivered **29.45 QPS at 29.42% utilization** and T100 delivered **120.20 QPS at 18.75% utilization**. These figures use the dashboard’s 48-hour peak reference at midnight and cover one hour only.
+
+The controller returned **3,173 unfinished URLs** to the legacy queues. By 01:09 on December 21, all 16 ingestion owners had drained and the legacy pipeline was back online.
+
+#### Matched morning comparison
+
 **Window selection.** The legacy crawlers returned at 04:48 on December 20. The last complete dashboard hour available at analysis time ended at 13:00. I used every complete hour between those boundaries and compared the same hours on December 19. The trial controller recorded all 16 workers in each of the 480 minute samples. Its independent count averaged 712.05 QPS, within 0.05 QPS of the dashboard calculation with a 30-second difference in window alignment.
 
 **Hourly results.** The redesigned fleet completed more successful requests in every matched hour, both overall and in each priority group. Even its slowest hour averaged 681.1 QPS, above the highest legacy hour at 471.3 QPS. Hourly averages cannot establish a 30-second minimum.
@@ -242,9 +270,9 @@ The [system architecture](https://github.com/NTU-CSIE5376/WebCrawler/blob/1f40ac
 
 All rates are successful responses per second. The [hourly counts](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/fleet-comparison.csv) also cover the rest of the December 19 trial. Across all 16 complete hours from 05:00 to 21:00, including the API disruption, the fleet averaged 617.5 QPS. The matched comparison ends at 13:00 because the corresponding later hours were unavailable on December 20.
 
-**Rollout follow-up.** A separate December 20 validation stopped after 54 minutes when two database deadlocks caused workers to exit. The legacy frontend returned before the eight-hour baseline began. Some trial consumers remained active, so the comparison measures crawler throughput and cannot establish an isolated ingestion speedup. Two owners’ checkpoints still needed reconciliation at the last inspection.
+**Rollout follow-up.** A separate December 20 validation stopped after 54 minutes when two database deadlocks caused workers to exit. The legacy frontend returned before the eight-hour baseline began. Some trial consumers remained active, so the comparison measures crawler throughput and cannot establish an isolated ingestion speedup. I stopped the remaining trial consumers and preserved the two owners’ unfinished files for reconciliation without rewinding production checkpoints.
 
-[PR #200](https://github.com/NTU-CSIE5376/WebCrawler/pull/200) adds logging and skips confirmed transaction aborts after three attempts. It was outside both comparison windows. Skipped records can be lost once checkpoints advance, so future runs must report skipped rows alongside successful writes.
+[PR #200](https://github.com/NTU-CSIE5376/WebCrawler/pull/200) adds logging and skips confirmed transaction aborts after three attempts. The final eight-hour run included this change. Neither matched morning window used it. No batch errors were logged during the final measurement, so the run did not exercise the exhausted-retry path. Skipped records can be lost once checkpoints advance.
 
 ## 4. Potential projects
 
