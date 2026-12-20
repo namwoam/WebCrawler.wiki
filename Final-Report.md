@@ -173,9 +173,29 @@ Higher priority did not improve throughput in this test. After the change, the m
 
 The split did not resolve the throughput swings. Fleet throughput averaged **417.8 QPS**, with ten-minute averages ranging from **386.7 to 462.7 QPS**. Crawler 8 was nearly idle during the test, which limits how much of the result we can attribute to placement. With no demonstrated throughput benefit to justify another service and a network transfer, I rolled back the split and removed the transfer API from the design.
 
-**Could Python pause the event loop during a burst?** Parsing responses and tracking jobs create many short-lived Python objects. When Python runs cyclic garbage collection on the crawler's main thread, download callbacks wait. I [raised the generation-zero threshold](https://github.com/namwoam/WebCrawler/commit/f674801) from **700 to 7,000 net object allocations** in each crawler engine process. This lets Python do more work between collection attempts. It can also leave unreachable cycles in memory longer. I kept the older-generation thresholds unchanged and restored the original settings when the engine stopped.
+#### Reducing long pauses in the crawler event loop
 
-The [integrated worker](https://github.com/NTU-CSIE5376/WebCrawler/pull/195) also reports feedback and checks for missed jobs every five seconds. It uses a soft pace of 65 request starts/s to target 50 successful responses/s. The final eight-hour run tested these settings together, so it cannot isolate the effect of the garbage collection change.
+**What I observed.** Moving ingestion off the crawler host did little to stabilize downloads. Even with parsing and JSON output running in separate processes, a worker could still fall below 30 successful responses per second for a full 30-second window. I wanted to know whether Scrapy was getting enough opportunities to start downloads and handle completed requests.
+
+**What I measured.** I scheduled a callback on each crawler’s event loop every 20 ms and recorded how late it ran. For example, if the callback ran after 120 ms, I recorded 100 ms of delay. In the first December 18 production test, the slowest 1% of callbacks ran at least **111 ms late**. I also timed job polling, feedback generation and file operations. In a local replay, I recorded when Python’s cyclic garbage collector started and stopped so I could check whether collections overlapped long delays. The production timer measured delays from all causes.
+
+**Why I tested 7,000.** Tracking requests and updating jobs creates many short-lived Python objects. Python normally releases these objects as soon as their last reference disappears. It also periodically scans for groups of objects that keep one another alive. When that scan runs on the engine thread, download callbacks have to wait.
+
+I [raised Python’s generation-zero threshold](https://github.com/namwoam/WebCrawler/commit/f674801) from **700 to 7,000 net allocations**. I chose a tenfold increase to give the engine more room to process a burst before triggering another scan, while keeping automatic collection enabled. The trade-off is that unreachable cycles can occupy memory longer. I kept the older-generation thresholds unchanged and restored the original settings at shutdown. The experiment tested one higher threshold and did not establish an optimum.
+
+**What changed in production.** I compared two 30-minute runs on December 18. Each used 16 crawlers, four parser processes per crawler and a limit of 12,000 active jobs per crawler. Alongside the higher threshold, I moved feedback and periodic job checks to five-second intervals, raised the soft pace from 55 to 65 request starts per second and allowed queued requests to catch up after a short delay. Both runs counted successful scheduled HTTP responses.
+
+| Metric | Earlier settings | [Revised settings](https://github.com/NTU-CSIE5376/WebCrawler/pull/195) |
+|---|---:|---:|
+| Fleet throughput | 572.83 QPS | **794.15 QPS** |
+| Average throughput per crawler | 35.80 QPS | **49.63 QPS** |
+| 30-second worker windows below 30 QPS | 122 of 960 | **23 of 960** |
+| 99th-percentile callback delay | 111.4 ms | **85.7 ms** |
+| Mean callback delay | 10.3 ms | 14.1 ms |
+
+**Fleet throughput rose 38.6%, and the number of low-throughput windows fell 81.1%.** The longest delays became less severe even as the average callback ran later. I kept the revised settings for the [final eight-hour run](#33-fleet-trials-and-recovery), which sustained 793.1 QPS. Because the settings changed together on live traffic, the comparison cannot tell us how much of the gain came from garbage collection alone.
+
+#### Reducing API memory use
 
 I also fixed an API memory problem uncovered by the longer trial. A request for one crawler's job inventory enumerated a parent directory with over 802,000 entries. Opening the requested partition directly brought anonymous memory to about 621 MiB ten minutes after deployment. I added a regression test that rejects a parent scan and set the [API memory limit](https://github.com/NTU-CSIE5376/WebCrawler/pull/194) to 12 GiB. During a separate December 20 validation run, anonymous memory peaked at 2.34 GiB and the API recorded zero OOM kills.
 
