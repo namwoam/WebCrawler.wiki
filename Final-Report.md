@@ -102,7 +102,42 @@ For example, 1,800 queued Wikipedia URLs do not occupy 1,800 download slots. The
 
 **Separate selection from execution.** I extended the [manual crawl API](https://github.com/NTU-CSIE5376/WebCrawler/pull/84) with two job modes. A **fetch** job returns HTML and metadata to its caller. An **ingest** job follows the parsing, link extraction and persistence path. Both share downloader capacity and site policy. The offerer owns ranking and URL selection. The crawler owns when a request can run and reports what it actually completed. This lets the offerer use feedback without duplicating crawler policy.
 
-**The refill decision.** I experimented with mixed-integer optimization and predictive control. The difficult part was estimating service capacity from a workload the offerer itself had chosen. A domain receiving few URLs could report low QPS even when it could handle more. A controller that treated that rate as a hard ceiling could keep the domain undersupplied. I replaced the [earlier planner](https://github.com/NTU-CSIE5376/WebCrawler/pull/161) with a [binary refill decision](https://github.com/NTU-CSIE5376/WebCrawler/pull/196).
+#### How the predictive planner worked
+
+I first tried to answer two questions in one optimization problem. How many URLs should the offerer send now, and which domains would turn those URLs into the most valuable successful responses? In [PR #161](https://github.com/NTU-CSIE5376/WebCrawler/pull/161), I used a mixed-integer program (MIP) to choose whole numbers of URLs for each domain over three one-minute steps. The offerer sent only the first step, then recalculated the plan from fresh crawler feedback. This rolling approach is called model predictive control (MPC).
+
+The distinction between **unfinished** and **runnable** work mattered. Consider a site with 1,800 unfinished URLs and an estimated rate of six successful responses per second. At that rate, the site could contribute at most 360 responses in the next minute. A crawler targeting 50 QPS needs 3,000 responses in that minute. Even with a long queue on this site, the other domains would have to supply at least 2,640 responses.
+
+The later model tracked both queues for each domain. It estimated how much existing work would finish before new jobs arrived, then applied the following calculation at each step.
+
+| Planning decision | How the MIP modeled it |
+|---|---|
+| How much work can finish? | Add new offers to unfinished work. Estimate how many URLs can become runnable under the site's observed service rate. Predicted completions cannot exceed either runnable work or the site's estimated capacity for that minute. Carry the remainder into the next step. |
+| Which plan is preferable? | Reward high-value URLs and predicted successes up to the 50 QPS target. Give earlier results more weight. Penalize excess queues and abrupt changes in refill size. |
+| What limits apply? | Respect eligible URL counts and active-domain limits. Send at most 50,000 URLs per refill and keep at most 100,000 outstanding per crawler. |
+
+I built a feasible greedy plan first. The HiGHS solver then had 15 seconds to improve it. The offerer checked the returned plan against the queue and inventory limits and accepted it only if it scored at least as well as the greedy plan. Even a timed-out solve could return a usable plan. Both plans relied on the same forecast.
+
+#### Why I replaced the MIP
+
+In an [early production trial](https://github.com/NTU-CSIE5376/WebCrawler/pull/161), tens of thousands of URLs remained pending while the fleet alternated between large refills and very little new work.
+
+| Consecutive five-minute window | URLs offered per second | HTTP completions per second |
+|---|---:|---:|
+| First | 1,112 | 344 |
+| Second | 74 | 338 |
+| Third | 472 | 511 |
+
+The offer rate fell by 93% between the first two windows, while completions barely changed. The fleet was still processing earlier offers. These measurements exposed two weaknesses in the control loop.
+
+- **The planner influenced its own forecast.** When I sent a domain too little work, its observed QPS could fall even if the site had spare capacity. Using that low rate to limit predicted completions made additional URLs look less valuable in the next plan. A solver could optimize that forecast correctly and still leave the site undersupplied.
+- **Feedback arrived after the workload had changed.** Selecting, claiming and publishing URLs took time. A large refill could leave a long queue of site-delayed requests. The next plan could cut offers while the crawler was running out of immediately useful work elsewhere.
+
+I later separated runnable work from site-delayed work and accounted for publication delay. In a local replay with a simulated crawler, the revised planner reduced the number of 30-second windows below 30 QPS from **30 of 90 to zero**. That replay did not establish the same result on production traffic. The trial also did not isolate solver timeouts as the cause of the swings.
+
+#### The refill decision used in the final run
+
+I replaced the predictive planner with a [binary refill decision](https://github.com/NTU-CSIE5376/WebCrawler/pull/196). The offerer first decides whether the worker needs more usable work. If it does, the offerer uses domain forecasts and ranking to divide one refill. A forecast error can still affect which sites receive URLs, but the worker no longer needs a three-minute plan before it can refill.
 
 1. Read the worker's queue and successful-response feedback. Wait when processing is saturated or the worker has at least **10,000 usable URLs**. Count site-delayed work only to the extent it is expected to become runnable within the coverage window.
 2. When the gate opens, size one refill for 60 seconds of work. At 50 QPS this is **3,000 URLs**, subject to available demand, a 50,000-URL refill ceiling and a 100,000-URL outstanding limit. Check again five seconds after completing the decision.
