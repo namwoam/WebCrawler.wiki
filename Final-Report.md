@@ -487,6 +487,6 @@ The experience changed how I approach software architecture. I now start by trac
 
 ## 6. Feedback
 
-**For the course.** A shared benchmark dataset and a deployment calendar would make cross-team experiments easier to interpret. A common set of counters for successful downloads, persisted pages, indexed documents and skipped records would let teams trace the effect of one change across the entire search engine.
+**1. Spend the first two weeks understanding the system.** I recommend setting aside the first two weeks entirely for reading the code and learning how the components work together. During that time, I would hold off on proposing or implementing changes. A good starting point is to trace one URL from selection through crawling and ingestion to indexing. By the end of the second week, each team member should be able to explain what each component does, why it works that way, and how a change in one place could affect the rest of the system.
 
-**For the next team.** Start with one real page. Follow its request, the file it produces, the URLs it discovers and the database rows that change. Then restart a worker halfway through and follow the same page again. That exercise reveals where to put the first measurements and which state the system must preserve.
+**2. Keep business impact in view throughout the project.** Before investing time in an optimization, ask who will benefit, what outcome should improve, and how the team will measure it. For example, if the goal is fresher search results, a higher crawl rate only helps if updated pages reach the index sooner. Check that outcome throughout the project. If the numbers show that the bottleneck lies elsewhere, redirect the effort, even if the original problem is technically interesting.
