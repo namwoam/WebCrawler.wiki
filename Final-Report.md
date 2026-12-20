@@ -195,11 +195,56 @@ The split did not resolve the throughput swings. Fleet throughput averaged **417
 
 **What I observed.** Moving ingestion off the crawler host did little to stabilize downloads. Even with parsing and JSON output running in separate processes, a worker could still fall below 30 successful responses per second for a full 30-second window. I wanted to know whether Scrapy was getting enough opportunities to start downloads and handle completed requests.
 
-**What I measured.** I scheduled a callback on each crawler’s event loop every 20 ms and recorded how late it ran. For example, if the callback ran after 120 ms, I recorded 100 ms of delay. In the first December 18 production test, the slowest 1% of callbacks ran at least **111 ms late**. I also timed job polling, feedback generation and file operations. In a local replay, I recorded when Python’s cyclic garbage collector started and stopped so I could check whether collections overlapped long delays. The production timer measured delays from all causes.
+**How I measured a pause.** Each time a timer callback ran, it asked Twisted to call it again 20 ms later. I measured the gap between consecutive calls with a monotonic clock and subtracted 20 ms. A 120 ms gap produced one observation of 100 ms of delay. This measures how late the loop ran Python code. It cannot tell when a network packet arrived.
 
-**Why I tested 7,000.** Tracking requests and updating jobs creates many short-lived Python objects. Python normally releases these objects as soon as their last reference disappears. It also periodically scans for groups of objects that keep one another alive. When that scan runs on the engine thread, download callbacks have to wait.
+In the first December 18 run, **10,803 of 950,359 timer observations were over 100 ms late**. Across those long intervals, the median fraction of elapsed time that the main thread spent executing on a CPU was 97.4%. That led me to investigate what the thread was doing while callbacks waited.
 
-I [raised Python’s generation-zero threshold](https://github.com/namwoam/WebCrawler/commit/f674801) from **700 to 7,000 net allocations**. I chose a tenfold increase to give the engine more room to process a burst before triggering another scan, while keeping automatic collection enabled. The trade-off is that unreachable cycles can occupy memory longer. I kept the older-generation thresholds unchanged and restored the original settings at shutdown. The experiment tested one higher threshold and did not establish an optimum.
+#### When does Python run garbage collection?
+
+The crawlers ran CPython 3.12. It uses two mechanisms to reclaim objects.
+
+1. **Reference counting handles most objects immediately.** Suppose a callback builds a temporary list of jobs. Once the last strong reference to the list disappears, CPython normally releases it and drops its references to the jobs. Jobs still referenced by the worker remain alive. [CPython reference counting](https://docs.python.org/3.12/c-api/refcounting.html#c.Py_DECREF)
+2. **Cyclic garbage collection handles objects that keep each other alive.** Imagine a job that points to a callback which, in turn, holds a reference to the job. Removing the job from the active queue can leave both reference counts above zero. The collector can reclaim the pair if nothing outside the cycle can reach it. This is an example of a cycle. The trace did not identify a specific leaking job.
+
+**What triggers a scan?** CPython counts allocations of objects that support cyclic collection, such as lists and dictionaries, and subtracts deallocations. With automatic collection enabled, exceeding the generation-zero threshold normally [schedules a collection](https://github.com/python/cpython/blob/3.12/Modules/gcmodule.c#L2133-L2161). The interpreter [checks for pending work](https://github.com/python/cpython/blob/3.12/Python/ceval_gil.c#L960-L968) as it executes Python code. A collection can therefore interrupt a callback before it returns to Scrapy.
+
+For example, suppose the net count reaches 700 for the first time after 1,000 allocations and 300 deallocations. The next allocation takes it to 701 and crosses the original threshold. With the revised threshold, the count would have to reach 7,001. A crawler can process many URLs without crossing the threshold, or cross it while preparing one large job.
+
+**How much does Python scan?** New tracked objects start in generation 0. Those that survive a collection move to an older generation. CPython usually examines the youngest objects. As collections accumulate, it can include generation 1 and eventually generation 2, which covers all three generations. CPython also checks how much the long-lived population has grown before automatically starting a full collection. A large scan can occupy the crawler thread even if it finds little garbage. [Python 3.12 GC thresholds](https://docs.python.org/3.12/library/gc.html#gc.set_threshold) · [Generation selection](https://github.com/python/cpython/blob/3.12/Modules/gcmodule.c#L1336-L1385)
+
+**Why I tested 7,000.** The crawler repeatedly builds temporary job lists, per-domain dictionaries and counters while keeping thousands of active jobs in memory. I [changed the thresholds](https://github.com/namwoam/WebCrawler/commit/f674801) from `(700, 10, 10)` to `(7000, 10, 10)` to give temporary objects more time to disappear through reference counting before the next scan. This can also leave unreachable cycles in memory longer. I kept automatic collection enabled and restored the original thresholds at shutdown. The tenfold increase was an experiment. The best threshold remains an open question.
+
+#### Where the crawler spent time during delays
+
+I timed operations on the event-loop thread in both 30-minute runs. The table compares the 99th percentile of recorded call durations with the time each operation overlapped a late timer. For timers over 100 ms late, I counted only the interval from the scheduled deadline to the actual callback. The overlap columns sum these intervals across 16 workers.
+
+| Main-thread operation | Earlier P99 | Revised P99 | Earlier overlap | Revised overlap |
+|---|---:|---:|---:|---:|
+| Build per-domain feedback | 67.0 ms | 37.4 ms | 133.3 s | 6.0 s |
+| Serialize and write feedback | 11.4 ms | 12.4 ms | 12.3 s | 0.9 s |
+| Load jobs into local queues | 20.0 ms | 22.3 ms | 11.0 s | 4.2 s |
+| Refill the downloader | 11.2 ms | 8.8 ms | 36.8 s | 40.7 s |
+| Save job progress | 11.6 ms | 13.1 ms | 87.4 s | 193.3 s |
+
+Building feedback meant walking the active queues and counting ready, delayed and in-flight requests. In the first run, building the snapshot overlapped about **11 times** as much delay as writing it. Moving feedback from once a second to once every five seconds cut the number of snapshots from 28,800 to 5,760. Saving job progress still overlapped substantial delays in the faster run.
+
+These durations include work that happens inside a call. For example, a refill can load jobs, and a collection can interrupt a save. The rows overlap and cannot be added. The probe recorded job loads, refills and snapshot builds lasting at least 0.2 ms. It did not capture the entire polling routine as a separate interval.
+
+**Direct evidence of a GC pause.** I used [Python’s GC callbacks](https://docs.python.org/3.12/library/gc.html#gc.callbacks) in a local replay and in the revised production run to record when each collection started and stopped on the main thread. This let me place a real collection on the same timeline as the crawler timer.
+
+![A full collection on crawler 0 overlapped 251.76 ms of a 274.96 ms callback delay.](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/gc-timing.png)
+
+*Figure 4. Measured on crawler 0 after tuning. Collection began before the timer was due. Only the part after 20 ms contributed to the measured delay.*
+
+| Revised run, all 16 workers | Main-thread collections | Median duration | P99 duration |
+|---|---:|---:|---:|
+| Generation 0 | 47,023 | 10.1 ms | 30.8 ms |
+| Generation 1 | 4,248 | 42.0 ms | 89.5 ms |
+| Generation 2 (full) | 388 | 274.1 ms | 478.1 ms |
+
+All 388 full collections overlapped a timer delay above 100 ms. Together they overlapped **105.3 of the 706.5 worker-seconds** spent late in those intervals. This confirms that full collections could delay download callbacks even after tuning. The earlier run recorded timer delays without GC start and stop events, so I could not measure how much collection time the threshold change saved.
+
+#### Reducing interruptions and measuring the result
 
 **How I reduced interruptions.** Alongside the higher collection threshold, I made two changes to reduce work on the loop and help it recover after a pause.
 
@@ -230,7 +275,7 @@ I first shipped a [two-pass streaming reader](https://github.com/NTU-CSIE5376/We
 
 ![Process memory at three input sizes and Wikipedia request throughput at four AutoThrottle targets](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/limits.png)
 
-*Figure 4. Left, the initial [streaming benchmark](https://github.com/NTU-CSIE5376/WebCrawler/pull/153). Right, [four Wikipedia experiments](https://github.com/NTU-CSIE5376/WebCrawler/pull/87) with disjoint samples. Both experiments helped choose limits. Increasing the AutoThrottle target beyond eight produced no additional throughput.*
+*Figure 5. Left, the initial [streaming benchmark](https://github.com/NTU-CSIE5376/WebCrawler/pull/153). Right, [four Wikipedia experiments](https://github.com/NTU-CSIE5376/WebCrawler/pull/87) with disjoint samples. Both experiments helped choose limits. Increasing the AutoThrottle target beyond eight produced no additional throughput.*
 
 For #171, I separated the work by what a record means. A **discovery** says that a link points to a URL. Repeated links can be aggregated while preserving counts, the first nonempty anchor and the highest-scoring parent. A **content result** describes a fetch. It carries status, history and counters whose order matters. Each path now has a dedicated worker and SQL implementation, with shared connection and transaction handling.
 
