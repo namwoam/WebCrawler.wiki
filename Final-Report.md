@@ -356,22 +356,28 @@ A illustrates why the offerer reserves capacity. Its forecast calls for only 10 
 
 **4. Split the reservation for ranks 21–100.** C and D each get a first share of 900 ÷ 2 = 450. C can supply only **350** eligible URLs and D only **400**. Neither can use the remaining 150, so the shared budget grows from 1,500 to **1,650**.
 
-**5. Fill unmet demand in domain-score order.** The offerer subtracts each reserved allocation from that site's deficit. It visits tied scores in ascending domain ID order. Assume the IDs follow alphabetical order here.
+**5. Fill unmet demand in domain-score order.** The reserved rounds explore how much extra work priority sites can handle. The shared round then fills forecast demand. For each site, the offerer calculates `unmet = max(0, forecast deficit − reserved allocation)`. A surplus at one site cannot satisfy another site's deficit.
 
-- A and C have already exceeded their deficits. D still needs 100 URLs but has exhausted its eligible inventory.
-- B receives another 200 to reach its deficit of 700. This leaves 1,450 shared URLs.
-- E has the higher score of the two remaining sites. It receives its full deficit of 800, leaving 650.
-- F needs 690 but receives the last 650. Its remaining deficit of 40 must wait for another decision.
+| Site | Forecast deficit | Exploration (reserved) | Unmet after exploration | Exploitation (shared) | New URLs offered | Pending after refill |
+|---|---:|---:|---:|---:|---:|---:|
+| A | 10 | 100 | 0 | 0 | **100** | 150 |
+| B | 700 | 500 | 200 | 200 | **700** | 720 |
+| C | 240 | 350 | 0 | 0 | **350** | 410 |
+| D | 500 | 400 | 100 | 0 | **400** | 440 |
+| E | 800 | 0 | 800 | 800 | **800** | 900 |
+| F | 690 | 0 | 690 | 650 | **650** | 680 |
+| **Total** | **2,940** | **1,350** | **1,790** | **1,650** | **3,000** | **3,300** |
 
-| Site | Forecast deficit | Reserved allocation | Shared allocation | New URLs offered | Pending after refill |
-|---|---:|---:|---:|---:|---:|
-| A | 10 | 100 | 0 | **100** | 150 |
-| B | 700 | 500 | 200 | **700** | 720 |
-| C | 240 | 350 | 0 | **350** | 410 |
-| D | 500 | 400 | 0 | **400** | 440 |
-| E | 800 | 0 | 800 | **800** | 900 |
-| F | 690 | 0 | 650 | **650** | 680 |
-| **Total** | **2,940** | **1,350** | **1,650** | **3,000** | **3,300** |
+Of the 1,350 reserved URLs, **200 go beyond forecast demand**. A receives 90 extra and C receives 110 extra. That leaves 1,790 URLs of unmet demand across the other four sites, with 1,650 URLs left to allocate.
+
+The offerer visits sites in descending domain-score order, breaking ties by ascending domain ID. Assume the IDs follow alphabetical order here.
+
+- B receives another 200, leaving 1,450 shared URLs.
+- D still needs 100 URLs but has exhausted its eligible inventory. Even a larger budget would not help D in this refill.
+- E outranks F and receives all 800 URLs it needs, leaving 650.
+- F needs 690 and receives the last 650. It has eligible URLs available, but the budget runs out 40 URLs short.
+
+**Why the order matters.** The 3,000-URL budget exceeds the total forecast deficit by 60. By spending 200 URLs on exploration above forecast demand first, the offerer leaves **140 URLs of demand unmet**. If it filled known demand first, it could cover F’s remaining 40 URLs and still have 160 URLs for exploration. D’s inventory shortage would remain.
 
 **6. Claim, publish and check again.** The offerer selects the highest-scoring eligible URLs within each domain and submits them as ingest jobs. The table assumes all claims succeed and no downloads finish during publication. After five seconds, the offerer checks fresh feedback. A and C received room to explore higher rates, B used both rounds, and E and F competed for shared work. The crawler still enforces site limits, so the final response mix can differ from the allocation.
 
