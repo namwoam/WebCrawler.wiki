@@ -6,7 +6,7 @@
 
 **The fleet could deliver 68.52 million successful HTTP responses per day.** In the final eight-hour production run, all 16 crawlers reported every minute and completed **22,841,501 successful requests** at **793.1 QPS**, or **99.1%** of the 800 QPS fleet target. Sustaining that rate for 24 hours would yield 22,841,501 × 3 = **68,524,503 responses**. This projection assumes similar traffic and uninterrupted operation. It includes repeat visits and excludes manual fetches. The number of unique pages added to the index requires a separate measurement.
 
-In an earlier comparison over eight matched hours, the 16-crawler fleet delivered **53.6% more successful responses** with the redesign than with the legacy pipeline. The largest gains were on the sites we prioritized. Successful response rates rose to **5.54×** the baseline for the top 20 domains and **5.96×** for the top 100.
+In an earlier comparison over eight matched hours, the 16-crawler fleet achieved **1.54× the legacy throughput** with the redesign. The largest gains were on the sites we prioritized. Successful response rates rose to **5.54×** the baseline for the top 20 domains and **5.96×** for the top 100.
 
 I led two connected projects. [#163](https://github.com/NTU-CSIE5376/WebCrawler/issues/163) changed how the fleet selects, schedules and processes requests. [#171](https://github.com/NTU-CSIE5376/WebCrawler/issues/171) redesigned how the resulting pages and links reach the database. Both projects have run on production traffic and are awaiting merge.
 
@@ -20,13 +20,13 @@ The matched morning comparison below measures the performance gain over legacy. 
 
 | Scope | Legacy QPS | Redesign QPS | Throughput gain | Legacy utilization | Redesign utilization | Utilization gain |
 |---|---:|---:|---:|---:|---:|---:|
-| All domains | 463.7 | 712.0 | **+53.6%** | — | — | — |
-| Top 20 (T20) | 4.93 | 27.30 | **5.54×** | 4.76% | 26.39% | **+21.63 pp** |
-| Top 100 (T100) | 22.11 | 131.84 | **5.96×** | 3.41% | 20.33% | **+16.92 pp** |
+| All domains | 463.7 | 712.0 | **1.54×** | — | — | — |
+| Top 20 (T20) | 4.93 | 27.30 | **5.54×** | 4.76% | 26.39% | **5.54×** |
+| Top 100 (T100) | 22.11 | 131.84 | **5.96×** | 3.41% | 20.33% | **5.96×** |
 
 The fleet completed **20.51 million** successful requests during the trial versus **13.35 million** on legacy. Of the 7.15 million additional responses, **3.16 million came from T100**. Those sites accounted for 44% of the difference. T100 includes T20, so their gains overlap.
 
-For both windows I used the same 100 domains ranked by stored URL count and the same 48-hour peak rates. Utilization measures how much of that observed capacity the fleet used on average. Changes are in percentage points (pp). [Section 2.6](#26-measuring-how-well-we-use-the-fleet) explains the calculation.
+For both windows I used the same 100 domains ranked by stored URL count and the same 48-hour peak rates. Utilization measures how much of that observed capacity the fleet used on average. Each multiplier compares the redesign with legacy using the unrounded counts. With the same peak rates in both windows, utilization and throughput increase by the same factor. [Section 2.6](#26-measuring-how-well-we-use-the-fleet) explains the calculation.
 
 **Scope of the comparison.** These were the first eight complete morning hours shared by both deployments after the December 20 rollback. Matching clock hours reduces time-of-day differences. Site response times, available URLs and database load could still vary between days. The comparison measures the deployed systems together and cannot isolate the effect of one PR. Successful responses can include repeat visits and do not directly measure new indexed pages.
 
