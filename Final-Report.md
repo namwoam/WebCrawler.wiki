@@ -514,9 +514,9 @@ Before the November memory fix, the ingestor read a whole folder into `all_recs`
 
 I first shipped a [two-pass streaming reader](https://github.com/NTU-CSIE5376/WebCrawler/pull/153). This was the baseline for the December comparison. It handled discoveries before page results, flushed partial batches at folder boundaries and evicted the largest shard buffer under memory pressure. I later increased the [bounded discovery batch](https://github.com/NTU-CSIE5376/WebCrawler/pull/154) to 128,000 input records with a 2 GiB shared input budget per worker. Larger batches combined duplicate links before writing. The input budget excludes working memory such as Python objects and SQL parameters.
 
-![Process memory at three input sizes and Wikipedia request throughput at four AutoThrottle targets](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/limits.png)
+![Peak ingestor memory for whole-folder loading and bounded streaming at three input sizes](https://raw.githubusercontent.com/wiki/namwoam/WebCrawler/final-report-assets/limits.png)
 
-*Figure 6. Left, the initial [streaming benchmark](https://github.com/NTU-CSIE5376/WebCrawler/pull/153). Right, [four Wikipedia experiments](https://github.com/NTU-CSIE5376/WebCrawler/pull/87) with disjoint samples. Both experiments helped choose limits. Increasing the AutoThrottle target beyond eight produced no additional throughput.*
+*Figure 6. In the [streaming benchmark](https://github.com/NTU-CSIE5376/WebCrawler/pull/153), doubling the input from 200,000 to 400,000 records raised peak memory from 489 to 901 MiB with whole-folder loading. Bounded streaming held at 137 MiB in both tests.*
 
 For #171, I separated the work by what a record means. A **discovery** says that a link points to a URL. Repeated links can be aggregated while preserving counts, the first nonempty anchor and the highest-scoring parent. A **content result** describes a fetch. It carries status, history and counters whose order matters. Each path now has a dedicated worker and SQL implementation, with shared connection and transaction handling.
 
