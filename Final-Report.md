@@ -321,8 +321,6 @@ function refill_once(crawler):
 Repeat refill_once for this crawler, waiting 5 seconds after each call
 ```
 
-**Example.** Suppose a T20 site averages 1 successful response per second, has 50 URLs pending and has no publication delay. Its 60-second forecast calls for 60 URLs, leaving a deficit of **10**. If ten T20 sites qualify for the 600-URL reservation, each gets a first share of **60**. With enough eligible URLs, this site receives 60 new URLs, **50 more than its forecast deficit**. The shared round gives it zero additional URLs because its deficit is already covered. If it had started with 60 pending URLs, it would have had no deficit and would have skipped exploration entirely.
-
 I queried eligible inventory with [four independent database sessions](https://github.com/NTU-CSIE5376/WebCrawler/pull/177). The outbox supports submission retries. A crash between the database claim and the outbox write remains a recovery gap.
 
 **Giving important domains room to grow.** Every six hours, the ranking publisher selects policy-allowed, eligible domains with score 0.95. It orders them by total stored URL count across all statuses, with domain ID breaking ties. The API exposes the same ranking at `/v1/domain-ranking`. The offerer and the dashboard can therefore refer to the same sites without repeatedly counting the frontier.
@@ -333,13 +331,49 @@ I queried eligible inventory with [four independent database sessions](https://g
 | Ranks 21–100 | 30% reserved | 900 |
 | All eligible domains, including the top 100 | 50% shared | 1,500 |
 
-**How one 3,000-URL refill works.** Suppose ten sites in the top 20 and thirty sites ranked 21–100 qualify for exploration on this crawler. The offerer calculates both reservations from the original 3,000 URLs.
+##### Worked example — one crawler, six domains, 3,000 URLs
 
-1. **Ranks 1–20 split 600 URLs.** Each of the ten sites initially gets a share of 60. One site has only 15 eligible URLs, so the offerer divides its unused 45 among the other nine. Each of those nine receives 65, using the full reservation of 15 + 9 × 65 = **600 URLs**.
-2. **Ranks 21–100 split 900 URLs.** Each of the thirty sites gets a share of 30. Suppose each has only 25 eligible URLs. Together they take **750 URLs**. No site in this tier can use the remaining 150, so those URLs return to the shared pool.
-3. **All eligible sites compete for the remaining 1,650 URLs.** The offerer adds the unused 150 to the original 1,500 and fills unmet demand in descending domain-score order. A top-20 site that needed 90 new URLs and already received 65 can receive up to 25 more. A site outside the top 100 can also receive work in this round.
+This example uses illustrative inputs that I checked against the [refill allocator used in the final trial](https://github.com/namwoam/WebCrawler/blob/50b1fe6ff7c0d0316a2faea456a82c752eceb013/containers/scheduler_control/offerer/refill_control.py). Sites A and B are in T20. C and D are in T100 but outside T20. E and F are outside T100. All six already have active jobs, so none needs a new domain slot.
 
-If demand is sufficient, the three rounds allocate **600 + 750 + 1,650 = 3,000 URLs**. The reservations give high-value sites a chance to demonstrate spare capacity. Their share of successful responses still depends on latency, site limits and failures.
+**1. Decide whether to refill.** The crawler reports 300 ready URLs, no other outstanding work and no processing saturation. With no site delays or cooldowns, all 300 count as usable. The gate opens because 300 is below 10,000. At 50 QPS, the offerer budgets one minute of work. The smallest of 3,000 URLs, the 50,000 refill limit and the 99,700 remaining outstanding slots is **3,000 URLs**.
+
+**2. Calculate the forecast deficit.** Assume zero publication delay. For each domain, multiply its forecast QPS by 60 and subtract its pending URLs. The last column counts URLs the database can supply now. A highly ranked domain can have many stored URLs but few eligible for this refill.
+
+| Site | Rank | Score | Forecast QPS | Wanted for 60 s | Pending | Deficit | Eligible URLs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A | 4 | 0.95 | 1 | 60 | 50 | 10 | 100 |
+| B | 12 | 0.95 | 12 | 720 | 20 | 700 | 1,000 |
+| C | 35 | 0.95 | 5 | 300 | 60 | 240 | 350 |
+| D | 72 | 0.95 | 9 | 540 | 40 | 500 | 400 |
+| E | Outside T100 | 0.90 | 15 | 900 | 100 | 800 | 1,000 |
+| F | Outside T100 | 0.80 | 12 | 720 | 30 | 690 | 1,000 |
+
+All six sites have a positive deficit and a history of successful responses. None is waiting entirely on site limits. Only A–D qualify for reserved shares because of their ranks.
+
+**3. Split the T20 reservation.** A and B each get a first share of 600 ÷ 2 = 300. A has only 100 eligible URLs, so B receives the unused 200 as well. A gets **100** and B gets **500**.
+
+A illustrates why the offerer reserves capacity. Its forecast calls for only 10 more URLs, but the reservation lets it receive 100. With 150 URLs now pending, the crawler can test whether A can sustain more than 1 QPS. If A had started with 60 pending URLs, its deficit would have been zero and it would have skipped exploration.
+
+**4. Split the reservation for ranks 21–100.** C and D each get a first share of 900 ÷ 2 = 450. C can supply only **350** eligible URLs and D only **400**. Neither can use the remaining 150, so the shared budget grows from 1,500 to **1,650**.
+
+**5. Fill unmet demand in domain-score order.** The offerer subtracts each reserved allocation from that site's deficit. It visits tied scores in ascending domain ID order. Assume the IDs follow alphabetical order here.
+
+- A and C have already exceeded their deficits. D still needs 100 URLs but has exhausted its eligible inventory.
+- B receives another 200 to reach its deficit of 700. This leaves 1,450 shared URLs.
+- E has the higher score of the two remaining sites. It receives its full deficit of 800, leaving 650.
+- F needs 690 but receives the last 650. Its remaining deficit of 40 must wait for another decision.
+
+| Site | Forecast deficit | Reserved allocation | Shared allocation | New URLs offered | Pending after refill |
+|---|---:|---:|---:|---:|---:|
+| A | 10 | 100 | 0 | **100** | 150 |
+| B | 700 | 500 | 200 | **700** | 720 |
+| C | 240 | 350 | 0 | **350** | 410 |
+| D | 500 | 400 | 0 | **400** | 440 |
+| E | 800 | 0 | 800 | **800** | 900 |
+| F | 690 | 0 | 650 | **650** | 680 |
+| **Total** | **2,940** | **1,350** | **1,650** | **3,000** | **3,300** |
+
+**6. Claim, publish and check again.** The offerer selects the highest-scoring eligible URLs within each domain and submits them as ingest jobs. The table assumes all claims succeed and no downloads finish during publication. After five seconds, the offerer checks fresh feedback. A and C received room to explore higher rates, B used both rounds, and E and F competed for shared work. The crawler still enforces site limits, so the final response mix can differ from the allocation.
 
 ### 2.3 Project #163 — Free the crawler to download
 
