@@ -26,7 +26,7 @@ The matched morning comparison below measures the performance gain over legacy. 
 
 The fleet completed **20.51 million** successful requests during the trial versus **13.35 million** on legacy. Of the 7.15 million additional responses, **3.16 million came from T100**. Those sites accounted for 44% of the difference. T100 includes T20, so their gains overlap.
 
-For both windows I used the same 100 domains ranked by stored URL count and the same 48-hour peak rates. Utilization measures how much of that observed capacity the fleet used on average. Each multiplier compares the redesign with legacy using the unrounded counts. With the same peak rates in both windows, utilization and throughput increase by the same factor. [Section 2.6](#26-measuring-how-well-we-use-the-fleet) explains the calculation.
+For both windows I used the same 100 domains ranked by stored URL count and the same 48-hour peak rates. Utilization measures how much of that observed capacity the fleet used on average. Each multiplier compares the redesign with legacy using the unrounded counts. With the same peak rates in both windows, utilization and throughput increase by the same factor. [Section 2.7](#27-measuring-how-well-we-use-the-fleet) explains the calculation.
 
 **Scope of the comparison.** These were the first eight complete morning hours shared by both deployments after the December 20 rollback. Matching clock hours reduces time-of-day differences. Site response times, available URLs and database load could still vary between days. The comparison measures the deployed systems together and cannot isolate the effect of one PR. Successful responses can include repeat visits and do not directly measure new indexed pages.
 
@@ -40,7 +40,7 @@ In an earlier [six-hour integration test](https://github.com/NTU-CSIE5376/WebCra
 
 ### 1.3 Other work delivered this semester
 
-Alongside the two redesigns, I shipped [ten merged changes](#32-ten-merged-contributions) across the crawler and search engine. I also [moved the main database workload off the crawler host](#27-database-placement) to reduce competition for disk access.
+Alongside the two redesigns, I shipped [ten merged changes](#32-ten-merged-contributions) across the crawler and search engine. I also [moved the main database workload off the crawler host](#28-database-placement) to reduce competition for disk access.
 
 ## 2. Technical description
 
@@ -520,12 +520,6 @@ I first shipped a [two-pass streaming reader](https://github.com/NTU-CSIE5376/We
 
 For #171, I separated the work by what a record means. A **discovery** says that a link points to a URL. Repeated links can be aggregated while preserving counts, the first nonempty anchor and the highest-scoring parent. A **content result** describes a fetch. It carries status, history and counters whose order matters. Each path now has a dedicated worker and SQL implementation, with shared connection and transaction handling.
 
-The router batches whole pages toward **32,768 outlinks**, resolves hosts in columns and writes separate typed Parquet streams. Arrow keeps the columns intact through filtering, aggregation and feature extraction until the SQL driver needs Python rows. Keeping the crawler's JSONL boundary let me change downstream storage independently.
-
-In the [worker 11 production trial](https://github.com/NTU-CSIE5376/WebCrawler/pull/164), three buckets held 3.76 million discoveries and 35,991 content records. Parquet reduced routed storage from **7.97 GiB to 1.85 GiB**, a 77% reduction. The smaller files also reduced the amount of data that workers had to read.
-
-A later [staged aggregation replay](https://github.com/NTU-CSIE5376/WebCrawler/pull/175) reduced aggregation time by 63–66% across 3.96 million discoveries with matching per-shard payloads. That replay used simulated database timing.
-
 ### 2.5 Project #171 — Keep independent shards moving
 
 Discovery URLs were already sharded by destination. Splitting the workers alone could not remove database contention. I profiled the lookup, scoring, write, history and commit stages separately, then changed where the database spent time.
@@ -536,7 +530,46 @@ Discovery URLs were already sharded by destination. Splitting the workers alone 
 
 My first two-hour test of the columnar workers and SQL changes showed why concurrency mattered. Discoveries became ready at about **46,223/s** while checkpoints advanced at **39,030/s**. Content kept up at 517/s against 518/s arriving. That gap directed the next round of work toward discovery scheduling and aggregation. The subsequent 97,900/s backlog test measured the redesigned workers with a full input queue. The remaining capacity test is whether they can process 30 minutes of representative live output in 15 minutes, including the slowest owner.
 
-### 2.6 Measuring how well we use the fleet
+### 2.6 Project #171 — Process crawler output in columns with Arrow and Parquet
+
+The streaming reader bounded memory, but each ingestor still decoded the same mixed JSONL files twice. A worker updating fetch status had to parse records containing full page text and outgoing links. A worker counting links had to reconstruct Python objects for each occurrence of a repeated URL. Both spent time on data they would discard before the first database write.
+
+I kept the crawler’s JSONL output unchanged and moved the conversion into the router. **Apache Arrow** gives us typed columns in memory, so one operation can filter or group a batch of URLs. **Apache Parquet** stores those columns in compressed files, so each downstream worker can read only the fields it needs.
+
+#### From a page to two typed streams
+
+The [router](https://github.com/NTU-CSIE5376/WebCrawler/pull/197) groups whole pages toward a target of **32,768 outgoing links** per batch. It extracts destination hostnames in a column and assigns each distinct hostname an integer index. For example, if 1,000 links point to 12 hosts, Python only needs to apply the domain and shard rules to 12 hostnames. Arrow uses the indices to attach the results to all 1,000 links.
+
+I defined [two schemas](https://github.com/namwoam/WebCrawler/blob/d9044c89ff38e34104c76d9c0724259adfacd24c/libs/ipc/routed_schema.py) so the router and readers agree on field types before processing a batch. The [writer](https://github.com/namwoam/WebCrawler/blob/d9044c89ff38e34104c76d9c0724259adfacd24c/libs/ipc/parquet.py) bounds the memory held across destinations and publishes each file only after closing it.
+
+| Consumer | What it reads | Work performed on columns |
+|---|---|---|
+| Discovery ingestor | Destination URL, shard, link counts, anchor text and parent scores | Normalize URLs, apply trap rules and group repeated links within each destination shard. |
+| Content ingestor | Fetch metadata, including URL, status, timestamp and content hash | Skip the page body and outgoing links, validate the batch and partition rows by shard while preserving fetch order. |
+| Feature extractor | Successful page content and outgoing links | Filter for successful fetches and compute text length and link count in batches. |
+
+The SQL driver still needs Python rows. I delayed that conversion until each worker had selected the fields and records it needed. Specialized parsing, such as extracting embedded data from a YouTube page, still uses individual records.
+
+#### Combining repeated links without losing information
+
+Suppose three pages link to the same destination. The first has no anchor text, the second uses “Course notes” and the third uses “Lecture slides.” The third page has the highest parent score. The discovery ingestor produces **one database record** with three incoming links, “Course notes” as the first nonempty anchor, and the third page as the selected parent. If two parents tie, the earlier one wins.
+
+I applied the same rules across batches using [staged Arrow aggregation](https://github.com/NTU-CSIE5376/WebCrawler/pull/175). Each incoming chunk is grouped once. The worker merges pairs of chunks at the same stage in chronological order. With four chunks, it combines the first two, combines the next two, then merges those results. This avoids regrouping the entire accumulated shard every time a new chunk arrives.
+
+#### What the columnar changes saved
+
+I [replayed identical input](https://github.com/NTU-CSIE5376/WebCrawler/pull/164) through the JSONL and Parquet paths. The discovery records, content records and filtering audit fingerprints matched. The table shows the median of two runs per sample with database writes stubbed out.
+
+| Replay sample | JSONL writer and consumers | Parquet writer and consumers | Speedup | Routed size, JSONL → Parquet |
+|---|---:|---:|---:|---:|
+| Owner 0 | 8.00 s | 1.84 s | **4.35×** | 128.08 → 31.97 MiB |
+| Owner 12 | 16.03 s | 7.13 s | **2.25×** | 128.01 → 20.23 MiB |
+
+A separate replay of 3.96 million discoveries isolated the staged merge change. Aggregation took **63–66% less time** and produced matching database batches for every shard. That replay simulated database timing, so neither test establishes an end-to-end database speedup.
+
+On production worker 11, three buckets contained 3.76 million discoveries and 35,991 content records. Routed storage fell from **7.97 GiB to 1.85 GiB**, a 77% reduction. The worker cleared 30 minutes of output in 18.5 minutes, including waits for conversion. It reduced lag by 11.5 minutes but missed the 15-minute target. The clearest production gain from this trial was the reduction in storage.
+
+### 2.7 Measuring how well we use the fleet
 
 I added dashboard views for worker throughput, host CPU, memory, disk traffic and free space. I also developed **Top Domains Bandwidth Utilization** to answer a question that fleet QPS cannot answer. When the crawlers are busy, are the sites we value getting enough service?
 
@@ -556,7 +589,7 @@ The dashboard design holds the peak fixed across the displayed 48 hours and uses
 
 Each domain can peak at a different minute. The sum of peaks is a reference for comparing how consistently we serve the cohort. It is not a simultaneous capacity guarantee. I kept this historical peak out of the offerer's hard limits so a domain can outperform its previous best.
 
-### 2.7 Database placement
+### 2.8 Database placement
 
 At the start of the semester, our [storage investigation](https://github.com/namwoam/WebCrawler/issues/1) found one host near 90% disk write utilization while the other was below 10%. I [evaluated Cassandra, CockroachDB and YugabyteDB](https://github.com/namwoam/WebCrawler/issues/3). PostgreSQL compatibility made the latter two attractive because we could retain more of the application's SQL and database tooling. My teammates carried out the initial PostgreSQL-to-YugabyteDB migration.
 
