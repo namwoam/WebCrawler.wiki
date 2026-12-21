@@ -333,7 +333,13 @@ I queried eligible inventory with [four independent database sessions](https://g
 | Ranks 21–100 | 30% reserved | 900 |
 | All eligible domains, including the top 100 | 50% shared | 1,500 |
 
-Unused reservations return to the shared pool. This gives productive, high-value domains an opportunity to exceed their recent rate while letting other sites fill idle capacity. The percentages describe offered URLs. The completed response mix still depends on latency, site rules and failures.
+**How one 3,000-URL refill works.** Suppose ten sites in the top 20 and thirty sites ranked 21–100 qualify for exploration on this crawler. The offerer calculates both reservations from the original 3,000 URLs.
+
+1. **Ranks 1–20 split 600 URLs.** Each of the ten sites initially gets a share of 60. One site has only 15 eligible URLs, so the offerer divides its unused 45 among the other nine. Each of those nine receives 65, using the full reservation of 15 + 9 × 65 = **600 URLs**.
+2. **Ranks 21–100 split 900 URLs.** Each of the thirty sites gets a share of 30. Suppose each has only 25 eligible URLs. Together they take **750 URLs**. No site in this tier can use the remaining 150, so those URLs return to the shared pool.
+3. **All eligible sites compete for the remaining 1,650 URLs.** The offerer adds the unused 150 to the original 1,500 and fills unmet demand in descending domain-score order. A top-20 site that needed 90 new URLs and already received 65 can receive up to 25 more. A site outside the top 100 can also receive work in this round.
+
+If demand is sufficient, the three rounds allocate **600 + 750 + 1,650 = 3,000 URLs**. The reservations give high-value sites a chance to demonstrate spare capacity. Their share of successful responses still depends on latency, site limits and failures.
 
 ### 2.3 Project #163 — Free the crawler to download
 
