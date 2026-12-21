@@ -249,7 +249,7 @@ function should_refill(queue, feedback, now):
 
 For example, assume 8,500 usable URLs and 1,800 more waiting on one site at 6 QPS with no cooldown. The gate counts only 1,200 of the delayed URLs over 200 seconds. That gives **9,700 usable URLs**, so the gate opens even though the raw count is 10,300. The 10,000 threshold decides when to act. It does not cap the refill at the 300-URL gap.
 
-**Step 2. Size and distribute one refill.** The offerer reads current inventory only after the gate opens. It estimates how much work will remain when the new jobs arrive. A missing rate can justify a small probe. A measured zero-success rate suppresses new offers.
+**Step 2. Size and distribute one refill.** Once the gate opens, the offerer reads current inventory and estimates how much work will remain when new jobs arrive. It uses two kinds of probes. A **cold-start probe** gives a site without a usable rate estimate up to eight URLs. **Capacity exploration** lets a ranked site with observed successes receive more than its forecast deficit. A measured zero-success rate suppresses both.
 
 ```text
 function refill_once(crawler):
@@ -259,37 +259,69 @@ function refill_once(crawler):
     pending, outstanding = read_unfinished_jobs(crawler)
     budget = min(50,000, 100,000 - outstanding, ceil(target_qps × 60))
     if budget <= 0: return
-
-    ranks = read_domain_ranking()
+    initial_budget = budget
     slots = max(0, 200 - count_domains_with_pending_work(pending))
-    candidates = read_eligible_domains_and_url_counts(crawler)
+    ranks = read_domain_ranking()
+    candidates, available = read_eligible_domains_and_url_counts(crawler)
     horizon = 10,000 / target_qps
     delay = estimated_publication_seconds
     coverage = 60 + min(60, delay)
+    demand = empty ordered map
+    exploratory = empty set
+    claims = map with default value 0
 
-    for each positive-score candidate in descending domain score:
-        f = forecast(candidate, feedback, pending, now + delay + horizon)
+    # Estimate demand and identify sites that can test a higher rate.
+    for each distinct positive-score domain d in candidates by descending score:
+        f = forecast(d, feedback, pending, now + delay + horizon)
         if f.unavailable or f.success_qps == 0: continue
-        remaining = ceil(max(0, pending[candidate] - delay × f.rate))
+        remaining = ceil(max(0, pending[d] - delay × f.rate))
         wanted = ceil(f.rate × coverage) if f.rate > 0 else 8
-        if wanted > remaining and candidate has eligible URLs:
-            demand[candidate] = wanted - remaining
+        if remaining >= wanted or available[d] <= 0: continue
+        demand[d] = wanted - remaining
 
-    # Each grant uses budget and eligible inventory, plus a slot for a new site.
-    # Reserved rounds may explore beyond the forecast deficit.
-    Divide 20% of the original budget among eligible ranks 1–20
-    Divide 30% of the original budget among eligible ranks 21–100
-    For each domain in demand, highest domain score first:
-        Give up to max(0, demand[domain] - already_allocated[domain])
-        Stop when the shared budget is exhausted
+        q = feedback[d].queue       # Missing queue counts default to zero.
+        site_limited = q.site_blocked > 0 and
+                       q.ready + q.downloader_blocked + q.processing_blocked == 0
+        if f.success_qps is known and f.success_qps > 0 and not site_limited:
+            exploratory.add(d)
 
-    Claim URLs in score order within each domain
+    # Both rounds draw from the same budget and inventory.
+    function give(d, requested):
+        amount = min(requested, budget, available[d] - claims[d])
+        if amount <= 0: return 0
+        if pending[d] == 0 and claims[d] == 0:
+            if slots == 0: return 0
+            slots -= 1
+        claims[d] += amount
+        budget -= amount
+        return amount
+
+    # Reserved rounds can exceed demand[d] to test spare capacity.
+    for first, last, fraction in [(1, 20, 0.20), (21, 100, 0.30)]:
+        quota = floor(initial_budget × fraction)
+        eligible = domains in exploratory ranked first through last, in rank order
+        while quota > 0 and eligible is not empty:
+            share = ceil(quota / count(eligible))
+            again = empty list
+            for d in eligible:
+                added = give(d, min(share, quota))
+                quota -= added
+                if added > 0 and claims[d] < available[d]:
+                    again.append(d)
+            eligible = again
+
+    # Unspent reservations remain in budget. Only fill unmet demand here.
+    for d in demand, highest domain score first:
+        if budget == 0: break
+        give(d, max(0, demand[d] - claims[d]))
+
+    Claim claims[d] URLs per domain in descending URL score order
     Publish the claimed URLs through the persistent outbox
 
 Repeat refill_once for this crawler, waiting 5 seconds after each call
 ```
 
-Every allocation respects the remaining budget and eligible URL count. A new domain also needs a free slot. The reserved rounds split their quotas evenly among ranked domains with positive demand, observed successes and no indication that all waiting work is site-limited. They redistribute unused shares within the tier while possible. These rounds may exceed forecast demand to test spare capacity. The shared round uses the remaining budget, including unspent reservations.
+**Example.** Suppose a T20 site averages 1 successful response per second, has 50 URLs pending and has no publication delay. Its 60-second forecast calls for 60 URLs, leaving a deficit of **10**. If ten T20 sites qualify for the 600-URL reservation, each gets a first share of **60**. With enough eligible URLs, this site receives 60 new URLs, **50 more than its forecast deficit**. The shared round gives it zero additional URLs because its deficit is already covered. If it had started with 60 pending URLs, it would have had no deficit and would have skipped exploration entirely.
 
 I queried eligible inventory with [four independent database sessions](https://github.com/NTU-CSIE5376/WebCrawler/pull/177). The outbox supports submission retries. A crash between the database claim and the outbox write remains a recovery gap.
 
