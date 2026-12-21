@@ -542,6 +542,55 @@ The [router](https://github.com/NTU-CSIE5376/WebCrawler/pull/197) groups whole p
 
 I defined [two schemas](https://github.com/namwoam/WebCrawler/blob/d9044c89ff38e34104c76d9c0724259adfacd24c/libs/ipc/routed_schema.py) so the router and readers agree on field types before processing a batch. The [writer](https://github.com/namwoam/WebCrawler/blob/d9044c89ff38e34104c76d9c0724259adfacd24c/libs/ipc/parquet.py) bounds the memory held across destinations and publishes each file only after closing it.
 
+#### Router output schemas
+
+For a page with three outgoing links, the router writes one content row for the page and up to three discovery rows for the destinations. A same-domain link cap can reduce the discovery count. The content row retains the complete, ordered link list. The tables follow the field order in the trial’s PyArrow schemas. All fields allow nulls at the schema level. Consumers apply additional checks before writing to the database.
+
+**`DISCOVERY_SCHEMA` · One row per retained outgoing link**
+
+| Field | Arrow type | Meaning |
+|---|---|---|
+| `url` | `string` | Destination URL. |
+| `status` | `string` | The router sets this to `new`. |
+| `shard_id` | `int64` | Shard that owns the destination URL. |
+| `domain_id` | `int64` | Destination domain identifier. |
+| `domain_score` | `float64` | Score of the destination domain. |
+| `discovered_from` | `string` | URL of the page that contained the link. |
+| `discovery_source_type` | `int64` | Code identifying how the URL was discovered. |
+| `parent_page_score` | `float64` | Score of the referring page, when available. |
+| `inlink_count_approx` | `int64` | Incoming link count, initially 1 per link. |
+| `inlink_count_external` | `int64` | 1 for a cross-domain link, otherwise 0. |
+| `anchor_text` | `string` | Text of the link on the referring page. |
+| `url_priority` | `float64` | Explicit priority supplied with the link, if present. |
+| `source` | `int64` | Source code distinguishing natural discovery from YouTube channel priority. |
+
+**`CONTENT_SCHEMA` · One row per fetch result**
+
+| Field | Arrow type | Meaning |
+|---|---|---|
+| `url` | `string` | URL of the fetched page. |
+| `status` | `string` | Fetch outcome, such as `ok`. |
+| `fetched_at` | `string` | Fetch timestamp as supplied by the crawler. |
+| `fail_reason` | `string` | Reason for a failed fetch, if available. |
+| `content` | `large_string` | Page body. |
+| `outlinks` | `list<struct<url: string, domain_id: int64, anchor: string>>` | Ordered links with destination URL, domain identifier and anchor text. |
+| `shard_id` | `int64` | Shard that owns the fetched page. |
+| `domain_id` | `int64` | Domain identifier of the fetched page. |
+| `domain_score` | `float64` | Score of the fetched page’s domain. |
+| `content_hash` | `string` | SHA-1 digest of the content for a successful fetch. |
+| `title` | `string` | Page title. |
+| `hreflang_count` | `int64` | Number of hreflang annotations. |
+| `has_json_ld` | `bool` | Whether the page contains JSON-LD. |
+| `last_modified` | `string` | HTTP Last-Modified header value. |
+| `etag` | `string` | HTTP ETag header value. |
+| `cache_control` | `string` | HTTP Cache-Control header value. |
+| `is_redirect` | `bool` | Whether the result is a redirect. |
+| `redirect_hop_count` | `int64` | Number of redirect hops. |
+
+#### How each worker uses the columns
+
+The content ingestor selects 16 of the 18 fields. It skips `content` and `outlinks` when reading Parquet, so updating fetch history does not require loading the page body or its link list. The feature extractor reads both fields to calculate text length and link count.
+
 | Consumer | What it reads | Work performed on columns |
 |---|---|---|
 | Discovery ingestor | Destination URL, shard, link counts, anchor text and parent scores | Normalize URLs, apply trap rules and group repeated links within each destination shard. |
