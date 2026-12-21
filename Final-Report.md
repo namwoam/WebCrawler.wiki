@@ -108,15 +108,90 @@ I first tried to answer two questions in one optimization problem. How many URLs
 
 The distinction between **unfinished** and **runnable** work mattered. Consider a site with 1,800 unfinished URLs and an estimated rate of six successful responses per second. At that rate, the site could contribute at most 360 responses in the next minute. A crawler targeting 50 QPS needs 3,000 responses in that minute. Even with a long queue on this site, the other domains would have to supply at least 2,640 responses.
 
-The later model tracked both queues for each domain. It estimated how much existing work would finish before new jobs arrived, then applied the following calculation at each step.
+##### MIP formulation for one crawler
 
-| Planning decision | How the MIP modeled it |
+The [queue-aware planner in #161](https://github.com/namwoam/WebCrawler/blob/5745ac4576891a8a5192fc33a42c721418a05a13/containers/scheduler_control/offerer/latency_allocation.py) used three 60-second steps, indexed by $t=0,1,2$. Each domain $i$ had its own forecast. At 50 QPS, the soft target was $T=3{,}000$ successful responses per step. The solver could exceed it.
+
+| Symbol | Meaning in one planning cycle |
 |---|---|
-| How much work can finish? | Add new offers to unfinished work. Estimate how many URLs can become runnable under the site's observed service rate. Predicted completions cannot exceed either runnable work or the site's estimated capacity for that minute. Carry the remainder into the next step. |
-| Which plan is preferable? | Reward high-value URLs and predicted successes up to the 50 QPS target. Give earlier results more weight. Penalize excess queues and abrupt changes in refill size. |
-| What limits apply? | Respect eligible URL counts and active-domain limits. Send at most 50,000 URLs per refill and keep at most 100,000 outstanding per crawler. |
+| $x_{it}$ | Nonnegative integer number of new URLs to offer |
+| $p_{it}, r_{it}$ | Unfinished and runnable inventory carried into the step |
+| $q_{it}, a_{it}$ | Total and runnable inventory after adding offers and releasing site-delayed work |
+| $s_{it}, c_i$ | Forecast completions and the site's estimated service capacity per step |
+| $F_i, v_i$ | Eligible URLs and the normalized value assigned to each offer for this domain |
+| $X_t, C$ | Total new offers and the crawler's estimated capacity per step |
 
-I built a feasible greedy plan first. The HiGHS solver then had 15 seconds to improve it. The offerer checked the returned plan against the queue and inventory limits and accepted it only if it scored at least as well as the greedy plan. Even a timed-out solve could return a usable plan. Both plans relied on the same forecast.
+**Queue dynamics.** I initialized the queues from unfinished API jobs and crawler feedback, then advanced them through the estimated publication delay with no new offers. For each subsequent minute, the site could release up to $c_i$ more URLs into the runnable queue. I allowed fractional forecasts because they represent expected counts.
+
+```math
+\begin{aligned}
+q_{it} &= p_{it}+x_{it} \\
+a_{it} &= \min(q_{it},\,r_{it}+c_i) \\
+0 \le s_{it} &\le \min(a_{it},\,c_i), \qquad \sum_i s_{it} \le C \\
+p_{i,t+1} &= q_{it}-s_{it} \\
+r_{i,t+1} &= a_{it}-s_{it}
+\end{aligned}
+```
+
+The model estimated $c_i$ from successful responses, using inventory drain or parallelism divided by latency when outcome feedback was absent. The crawler-wide bound $C$ was the larger of the target and the sum of observed successful rates converted to one minute. A binary variable selected the smaller branch in the equation for $a_{it}$. This kept the solver from hiding runnable work to avoid a queue penalty.
+
+**Hard limits.** Let $O$ be outstanding URLs outside the candidate set, $A$ the number of domains already active, and $N$ the set of inactive candidates. A binary variable $z_i$ reserves one domain slot if the plan activates an inactive site.
+
+```math
+\begin{aligned}
+X_t &= \sum_i x_{it} \le 50{,}000, \qquad O+\sum_i q_{it} \le 100{,}000 \\
+\sum_t x_{it} &\le F_i && (i\notin N) \\
+\sum_t x_{it} &\le F_i z_i && (i\in N) \\
+\sum_{i\in N} z_i &\le \max(0,200-A), \qquad z_i\in\{0,1\}
+\end{aligned}
+```
+
+The first refill also had to fit the outstanding headroom measured before publication. This prevented the offerer from spending capacity that the model expected to become free later.
+
+**Objective.** The planner rewarded valuable offers and extra completions, then charged for excess inventory and sudden changes in refill size. The historical planner used a candidate's URL score when available and its domain score otherwise. It scaled that value relative to the best candidate, giving $v_i=0.2+0.8\,(\text{score}_i/\text{score}_{\max})$. A fresh zero-success observation set both value and buffer to zero.
+
+```math
+\max \sum_{t=0}^{2} 0.85^t
+\left[
+\sum_i v_i x_{it} + G_t
+- 1.25\sum_i E_{it} - 2R_t
+- 0.2\lvert X_t-X_{t-1}\rvert
+\right]
+```
+
+For a baseline with no new offers, let $S_t^0$ denote completions and $L_t$ the runnable queue allowance. Let $B_{it}$ be the site's queue allowance and $[u]_+=\max(0,u)$.
+
+```math
+\begin{aligned}
+G_t &= \min(T,\sum_i s_{it})-\min(T,S_t^0) \\
+E_{it} &= [q_{it}-B_{it}]_+ \\
+R_t &= \left[\sum_i r_{i,t+1}-L_t\right]_+
+\end{aligned}
+```
+
+- $G_t$ is the gain in forecast completions relative to a plan with no new offers. Both counts are capped at $T$ before subtraction. Extra completions beyond 3,000 earn no further completion reward.
+- $E_{it}$ counts queued URLs above the larger of the site's buffer and its projected pre-existing backlog. The buffer covered two steps, or one for a site whose waiting work was entirely site-limited, with an eight-URL minimum for probes except at a measured zero rate.
+- $R_t$ counts runnable URLs left after service above the larger of the no-offer runnable backlog and one target minute of work adjusted for outside queues.
+- $X_{-1}$ is the previous refill size. The discount gives earlier steps more weight. The solver used linear bounds for capped rewards, positive excesses and absolute differences.
+
+##### How MPC applied the plan
+
+The MIP chose a schedule. MPC determined when to replace it. For example, a plan of 2,500, 1,800 and 2,100 URLs authorized only the first 2,500. The offerer discarded the other two decisions when fresh feedback arrived.
+
+```text
+Every planning cycle for one crawler:
+    Read unfinished jobs, runnable queues and eligible URLs
+    Forecast service and advance queues through publication delay
+    plan = greedy_schedule(three steps)
+    candidate = solve_MIP(three steps, time_limit=15 seconds, gap=1%)
+    If candidate exists and passes a replay of the queue constraints:
+        If score(candidate) >= score(plan):
+            plan = candidate
+    Claim and publish only plan[0]
+    Start the next cycle on the 60-second cadence, after this cycle finishes
+```
+
+A time-limited solution could qualify. Both the greedy schedule and the MIP relied on the same forecast, so switching to greedy could handle a solver timeout but could not correct a biased service estimate.
 
 #### Why I replaced the MIP
 
@@ -139,10 +214,84 @@ I later separated runnable work from site-delayed work and accounted for publica
 
 I replaced the predictive planner with a [binary refill decision](https://github.com/NTU-CSIE5376/WebCrawler/pull/196). The offerer first decides whether the worker needs more usable work. If it does, the offerer uses domain forecasts and ranking to divide one refill. A forecast error can still affect which sites receive URLs, but the worker no longer needs a three-minute plan before it can refill.
 
-1. Read the worker's queue and successful-response feedback. Wait when processing is saturated or the worker has at least **10,000 usable URLs**. Count site-delayed work only to the extent it is expected to become runnable within the coverage window.
-2. When the gate opens, size one refill for 60 seconds of work. At 50 QPS this is **3,000 URLs**, subject to available demand, a 50,000-URL refill ceiling and a 100,000-URL outstanding limit. Check again five seconds after completing the decision.
-3. Read eligible inventory with [four independent database sessions](https://github.com/NTU-CSIE5376/WebCrawler/pull/177). Use the domain score to rank sites and the URL score to order pages within a site.
-4. Publish claimed URLs through a persistent outbox. Workers wake when a job appears and periodically check for missed notifications. The outbox allows submission retries. A crash between the database claim and the outbox write remains a recovery gap.
+##### Binary refill pseudocode
+
+The [gate and allocator](https://github.com/namwoam/WebCrawler/blob/50b1fe6ff7c0d0316a2faea456a82c752eceb013/containers/scheduler_control/offerer/refill_control.py) answer two separate questions. **Should we send work?** Then, if the gate opens, **how much should each site receive?** The [offerer service](https://github.com/namwoam/WebCrawler/blob/50b1fe6ff7c0d0316a2faea456a82c752eceb013/containers/scheduler_control/offerer/service.py) uses three time scales.
+
+| Setting | Final run | Purpose |
+|---|---:|---|
+| Pause after each decision | 5 seconds | Check again after a short wait |
+| Refill interval used for sizing | 60 seconds | Offer up to 50 × 60 = 3,000 URLs per decision |
+| Inventory coverage | 200 seconds | Estimate how much site-delayed work can run within 10,000 ÷ 50 seconds |
+
+**Step 1. Count usable work.** URLs waiting for shared downloader or processing capacity count toward inventory. A site-delayed URL counts only to the extent that the site is expected to serve it within the coverage window.
+
+```text
+function should_refill(queue, feedback, now):
+    if queue is missing and this offerer has already published: return NO
+    if target_qps == 0 or queue.processing_saturated: return NO
+
+    horizon = 10,000 / target_qps
+    usable = queue.ready + queue.downloader_blocked
+             + queue.processing_blocked + queue.active_downloads
+
+    for each site in feedback:
+        waiting = site.site_blocked
+        if waiting == 0 or site.success_qps == 0: continue
+        rate = max(site.success_qps or 0, site.active_success_qps or 0)
+        cooling = min(waiting, site.unavailable_urls)
+        delay = max(0, site.unavailable_until - now)
+        usable += min(waiting - cooling, rate × horizon)
+        usable += min(cooling, rate × max(0, horizon - delay))
+
+    return YES if usable < 10,000 else NO
+```
+
+For example, assume 8,500 usable URLs and 1,800 more waiting on one site at 6 QPS with no cooldown. The gate counts only 1,200 of the delayed URLs over 200 seconds. That gives **9,700 usable URLs**, so the gate opens even though the raw count is 10,300. The 10,000 threshold decides when to act. It does not cap the refill at the 300-URL gap.
+
+**Step 2. Size and distribute one refill.** The offerer reads current inventory only after the gate opens. It estimates how much work will remain when the new jobs arrive. A missing rate can justify a small probe. A measured zero-success rate suppresses new offers.
+
+```text
+function refill_once(crawler):
+    feedback, queue = read_crawler_feedback(crawler)
+    if should_refill(queue, feedback, now) == NO: return
+
+    pending, outstanding = read_unfinished_jobs(crawler)
+    budget = min(50,000, 100,000 - outstanding, ceil(target_qps × 60))
+    if budget <= 0: return
+
+    ranks = read_domain_ranking()
+    slots = max(0, 200 - count_domains_with_pending_work(pending))
+    candidates = read_eligible_domains_and_url_counts(crawler)
+    horizon = 10,000 / target_qps
+    delay = estimated_publication_seconds
+    coverage = 60 + min(60, delay)
+
+    for each positive-score candidate in descending domain score:
+        f = forecast(candidate, feedback, pending, now + delay + horizon)
+        if f.unavailable or f.success_qps == 0: continue
+        remaining = ceil(max(0, pending[candidate] - delay × f.rate))
+        wanted = ceil(f.rate × coverage) if f.rate > 0 else 8
+        if wanted > remaining and candidate has eligible URLs:
+            demand[candidate] = wanted - remaining
+
+    # Each grant uses budget and eligible inventory, plus a slot for a new site.
+    # Reserved rounds may explore beyond the forecast deficit.
+    Divide 20% of the original budget among eligible ranks 1–20
+    Divide 30% of the original budget among eligible ranks 21–100
+    For each domain in demand, highest domain score first:
+        Give up to max(0, demand[domain] - already_allocated[domain])
+        Stop when the shared budget is exhausted
+
+    Claim URLs in score order within each domain
+    Publish the claimed URLs through the persistent outbox
+
+Repeat refill_once for this crawler, waiting 5 seconds after each call
+```
+
+Every allocation respects the remaining budget and eligible URL count. A new domain also needs a free slot. The reserved rounds split their quotas evenly among ranked domains with positive demand, observed successes and no indication that all waiting work is site-limited. They redistribute unused shares within the tier while possible. These rounds may exceed forecast demand to test spare capacity. The shared round uses the remaining budget, including unspent reservations.
+
+I queried eligible inventory with [four independent database sessions](https://github.com/NTU-CSIE5376/WebCrawler/pull/177). The outbox supports submission retries. A crash between the database claim and the outbox write remains a recovery gap.
 
 **Giving important domains room to grow.** Every six hours, the ranking publisher selects policy-allowed, eligible domains with score 0.95. It orders them by total stored URL count across all statuses, with domain ID breaking ties. The API exposes the same ranking at `/v1/domain-ranking`. The offerer and the dashboard can therefore refer to the same sites without repeatedly counting the frontier.
 
